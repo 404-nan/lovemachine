@@ -1,0 +1,12 @@
+{
+  "state_dir": "/var/lib/love",
+  "gateway": {
+    "listen": "127.0.0.1:8420",
+    "admin_listen": "127.0.0.1:8422"
+  },
+  "memory_facade": {
+    "listen": "127.0.0.1:8421",
+    "token": "env:LOVE_MEMFACADE_TOKEN",
+    "projection_path": "/var/lib/love/projection.json"
+  }
+}

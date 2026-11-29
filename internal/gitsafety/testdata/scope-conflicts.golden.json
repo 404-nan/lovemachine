@@ -1,0 +1,8 @@
+[
+  {"name":"write_parent_child_conflicts","a":{"mode":"write","path":"/repo"},"b":{"mode":"write","path":"/repo/sub"},"want":true},
+  {"name":"write_same_path_conflicts","a":{"mode":"write","path":"/repo"},"b":{"mode":"write","path":"/repo"},"want":true},
+  {"name":"read_read_does_not_conflict","a":{"mode":"read","path":"/repo"},"b":{"mode":"read","path":"/repo/sub"},"want":false},
+  {"name":"read_write_overlap_conflicts","a":{"mode":"read","path":"/repo"},"b":{"mode":"write","path":"/repo/sub"},"want":true},
+  {"name":"sibling_write_paths_do_not_conflict","a":{"mode":"write","path":"/repo/a"},"b":{"mode":"write","path":"/repo/b"},"want":false},
+  {"name":"trailing_separator_same_path_conflicts","a":{"mode":"write","path":"/repo/"},"b":{"mode":"write","path":"/repo"},"want":true}
+]

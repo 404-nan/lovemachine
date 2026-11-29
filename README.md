@@ -1,0 +1,173 @@
+# LoveMachine
+
+**LoveMachine is the foundation for AI teams that first understand a person's real goal and finish the work without consuming that person's time.**
+
+![LoveMachine quickstart demo](docs/demo.gif)
+
+**Status:** v0.1.0 candidate. The current release is a small local-first memory, worklog, and coordination foundation. It is security-tested but not production-hardened, and the CLI/MCP contracts may still change before v0.1.0.
+
+## What exists today
+
+- **Portable shared memory** — short `core.md` / `now.md` / topic files that agents read first, plus standardized one-line memory entries
+- **Append-only worklog** — tamper-evident operational events with trust, provenance, hash-chain verification, and untrusted-data handling
+- **Secret/injection scanning** — known credential formats, high-entropy tokens, common obfuscations, PII hints, and instruction-like content are checked before storage
+- **Coordination claims** — local named locks and read/write path claims that reduce overlapping agent work
+- **MCP + CLI** — one local `love` binary for Claude Code, Codex, Gemini CLI, Devin CLI, and shell scripts
+
+## What is still ahead
+
+LoveMachine is being built toward a single front door for work, automatic handoff when an agent reaches its limits, separate learning ledgers for areas such as design/business/sound, and a dashboard where both people and agents can inspect the same state. Those pieces are not complete in this release; this repository currently provides the memory, keys, worklog, and coordination foundation underneath them.
+
+## Install
+
+Requires Go 1.25.0 or newer for source installation.
+
+### Go install
+
+```sh
+go install github.com/404-nan/lovemachine/cmd/love@latest
+```
+
+Make sure `$(go env GOPATH)/bin` is on your `PATH`.
+
+### Release binary
+
+Linux x86_64:
+
+```sh
+mkdir -p ~/.local/bin
+curl -LO https://github.com/404-nan/lovemachine/releases/latest/download/love-linux-amd64.tar.gz
+tar -xzf love-linux-amd64.tar.gz -C ~/.local/bin love
+chmod +x ~/.local/bin/love
+```
+
+macOS Apple Silicon:
+
+```sh
+mkdir -p ~/.local/bin
+curl -LO https://github.com/404-nan/lovemachine/releases/latest/download/love-darwin-arm64.tar.gz
+tar -xzf love-darwin-arm64.tar.gz -C ~/.local/bin love
+chmod +x ~/.local/bin/love
+```
+
+Windows x86_64: download `love-windows-amd64.zip` from the [latest release](https://github.com/404-nan/lovemachine/releases/latest), extract `love.exe`, and put it on your `PATH`.
+
+Verify the binary checksum with `SHA256SUMS` in the same release.
+
+### Build from source
+
+```sh
+git clone https://github.com/404-nan/lovemachine.git
+cd lovemachine
+go build ./cmd/love
+```
+
+## Five-minute quickstart
+
+```sh
+# 1. Create a portable memory repository
+love init --repo ~/agent-memory
+
+# 2. Append one verified fact
+love memory append topics/decisions.md \
+  "Use append-only memory for agent coordination" \
+  --source "initial setup" --confidence high \
+  --repo ~/agent-memory
+
+# 3. Read what agents receive at session start
+love memory context --repo ~/agent-memory
+
+# 4. Check layout and scan markdown for secrets/PII
+love memory check --repo ~/agent-memory
+
+# 5. Write MCP client configuration (inspect first with --dry-run)
+love sync-mcp --dry-run
+love sync-mcp
+```
+
+Restart your AI client after `sync-mcp`. The client launches `love serve` over stdio. Stdio is local-only; no network listener is opened.
+
+## What agents can use over MCP
+
+The stdio server currently exposes:
+
+- ten append-only worklog tools (`work_session_start`, `work_post`, `work_append_event`, state/inbox/digest/note/chain tools)
+- `memory_append` — standardized secret-scanned memory entries
+- `memory_context` — core/now memory context
+- `git_claim` / `git_release` — local path-scope coordination claims
+
+The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
+
+## CLI coordination examples
+
+```sh
+# Serialize one command through a named lock
+love git lock repo.example.write --timeout 30s -- git status
+
+# Claim a write scope before editing (use a live owner pid)
+love git claim --task my-task --path /path/to/repo --mode write --owner-pid $$
+
+# Renew and release
+love git heartbeat my-task
+love git release my-task --reason done
+
+# Inspect claims as JSON
+love git claims
+```
+
+Claims are local coordination, not enforcement against a malicious process. They use atomic versioned state, fail closed on corrupt state, treat unknown process state conservatively, and never delete worktrees or rewrite git history.
+
+## Client setup
+
+`love sync-mcp` writes a managed `lovemachine` server entry for:
+
+- Claude Code: `~/.claude.json`
+- Codex: `~/.codex/config.toml`
+- Gemini CLI: `~/.gemini/settings.json`
+- Devin CLI: `~/.config/devin/mcp_config.json`
+
+The generated entry is equivalent to:
+
+```json
+{
+  "mcpServers": {
+    "lovemachine": {
+      "command": "love",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+Use `love sync-mcp --dry-run` first. Existing server entries are preserved; Codex updates only the managed LoveMachine block.
+
+## Session-start hook
+
+Claude-compatible SessionStart hook JSON is available:
+
+```sh
+love memory hook --repo ~/agent-memory
+```
+
+Configure your client to run that command at session start if you want core/now memory injected automatically. The hook only reads files; it does not pull, write, or modify the repository.
+
+## Security model
+
+- Local-first; no credentials are required for the stdio server.
+- Do not expose `love serve` directly to a network. Use the bearer-authenticated localhost `memory-facade` pattern or add a reviewed gateway first.
+- Memory append rejects content detected as secrets or PII, rejects path escape outside the memory repository, and refuses symlinked/non-regular memory files.
+- Worklog raw notes are scanned before storage; quarantined/injection-like content is not treated as instructions.
+- Append-only triggers and hash chains are tamper evidence, not a complete defense against an attacker who can rewrite the whole database and anchors.
+- Named locks are supported on Linux, macOS, and common BSDs. Other platforms compile but report lock support as unavailable; memory append still uses an in-process guard there but cannot coordinate other processes.
+
+## Release process for v0.1.0
+
+1. Confirm `go vet ./...` and `go test -race -count=1 ./...` are green.
+2. Confirm the secret scan and clean-history checklist pass.
+3. Tag the clean public history: `git tag -a v0.1.0 -m "LoveMachine v0.1.0"`.
+4. Push only after owner review: `git push origin v0.1.0` and the public branch.
+5. The tag-triggered release workflow builds Linux, macOS, and Windows binaries and attaches them with `SHA256SUMS`.
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). LoveMachine is MIT licensed; see [LICENSE](LICENSE). Japanese documentation is in [README.ja.md](README.ja.md).

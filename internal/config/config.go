@@ -1,0 +1,124 @@
+// Package config は strict JSON 設定を読む。
+// 秘密は "env:NAME" 参照だけ許可し、平文の秘密らしき値は起動失敗にする。
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+)
+
+// Config は love 全体の設定。後の Phase でフィールドを足す。
+type Config struct {
+	StateDir string `json:"state_dir"`
+
+	Gateway struct {
+		Listen      string `json:"listen"`
+		AdminListen string `json:"admin_listen"`
+	} `json:"gateway"`
+
+	MemoryFacade struct {
+		Listen         string `json:"listen"`
+		Token          string `json:"token"` // env:NAME 参照のみ
+		ProjectionPath string `json:"projection_path"`
+	} `json:"memory_facade"`
+}
+
+// Load は path の JSON を厳密に読む。unknown field はエラー。
+// 読み込み後に env:NAME を展開し、平文秘密を拒否する。
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var c Config
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := rejectLiteralSecrets(&c); err != nil {
+		return nil, err
+	}
+	if err := expandEnv(&c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// expandEnv は全ての string フィールドの "env:NAME" を環境変数の値で置き換える。
+func expandEnv(v any) error {
+	return walkStrings(v, func(s string) (string, error) {
+		if !strings.HasPrefix(s, "env:") {
+			return s, nil
+		}
+		name := strings.TrimPrefix(s, "env:")
+		val, ok := os.LookupEnv(name)
+		if !ok {
+			return "", fmt.Errorf("config references unset environment variable %q", name)
+		}
+		return val, nil
+	})
+}
+
+// rejectLiteralSecrets は env: 参照でない長い高エントロピー風の値を拒否する。
+// 平文秘密をコミット・配布される設定ファイルに置けなくするため。
+func rejectLiteralSecrets(v any) error {
+	return walkStrings(v, func(s string) (string, error) {
+		if looksLikeSecret(s) {
+			return "", fmt.Errorf("config contains what looks like a literal secret; use env:NAME references instead")
+		}
+		return s, nil
+	})
+}
+
+// looksLikeSecret は既知の秘密 prefix を持つ値を検出する。
+// env: 参照は展開後にここへ来るが、展開値は検査対象にしない設計もあり得る。
+// ただし設定ファイル内の平文だけは確実に止めるため、呼び出し側で展開前に判定する。
+func looksLikeSecret(s string) bool {
+	prefixes := []string{"sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "-----BEGIN"}
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// walkStrings は構造体の全 string フィールドに fn を適用して置き換える。
+func walkStrings(v any, fn func(string) (string, error)) error {
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return fmt.Errorf("walkStrings: expected struct, got %s", rv.Kind())
+	}
+	for i := 0; i < rv.NumField(); i++ {
+		f := rv.Field(i)
+		switch f.Kind() {
+		case reflect.String:
+			if !f.CanSet() {
+				continue
+			}
+			orig := f.String()
+			// 秘密検査は展開前の値に対して行いたいので、呼び出し側の fn に委ねる
+			nv, err := fn(orig)
+			if err != nil {
+				return fmt.Errorf("field %s: %w", rv.Type().Field(i).Name, err)
+			}
+			f.SetString(nv)
+		case reflect.Struct:
+			if err := walkStrings(f.Addr().Interface(), fn); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build archive
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage dist
+          bin=love
+          archive="love-${GOOS}-${GOARCH}.tar.gz"
+          if [ "$GOOS" = windows ]; then
+            bin=love.exe
+            archive="love-${GOOS}-${GOARCH}.zip"
+          fi
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "stage/$bin" ./cmd/love
+          cp README.md LICENSE stage/
+          if [ "$GOOS" = windows ]; then
+            (cd stage && zip -q "../dist/$archive" "$bin" README.md LICENSE)
+          else
+            tar -C stage -czf "dist/$archive" "$bin" README.md LICENSE
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum love-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" ./* \
+            --title "LoveMachine $GITHUB_REF_NAME" \
+            --generate-notes || gh release upload "$GITHUB_REF_NAME" ./* --clobber
