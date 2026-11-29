@@ -75,6 +75,6 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum love-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" ./* \
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
             --title "LoveMachine $GITHUB_REF_NAME" \
-            --generate-notes || gh release upload "$GITHUB_REF_NAME" ./* --clobber
+            --generate-notes || gh release upload "$GITHUB_REF_NAME" ./* --clobber --repo "$GITHUB_REPOSITORY"
