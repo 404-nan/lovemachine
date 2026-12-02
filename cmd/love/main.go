@@ -28,7 +28,7 @@ usage: love <command> [flags]
 commands:
   serve          local stdio MCP server (worklog + memory + git claims)
   init           create a portable shared-memory repository
-  memory         memory commands: append context hook check
+  memory         memory commands: append context hook check compact
   sync-mcp       write MCP client config for Claude Code, Codex, Gemini, and Devin CLI
   git            coordination commands: lock claim release heartbeat claims
   projector      build external-memory projection.json
@@ -105,7 +105,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 func runMemory(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "memory command required: append context hook check")
+		fmt.Fprintln(stderr, "memory command required: append context hook check compact")
 		return 2
 	}
 	sub := args[0]
@@ -115,7 +115,10 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 	maxBytes := fs.Int("max-bytes", 12000, "maximum context bytes")
 	source := fs.String("source", "", "where the memory fact was verified")
 	confidence := fs.String("confidence", "medium", "low, medium, or high")
-	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true}
+	olderThan := fs.Int("older-than", 0, "compact: also archive dated now.md lines older than N days")
+	dryRun := fs.Bool("dry-run", false, "compact: report without writing")
+	merge := fs.Bool("merge", false, "compact: also merge duplicate records across core/now/top-level/topic files")
+	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true}
 	if err := fs.Parse(normalizeFlagOrder(args[1:], valued)); err != nil {
 		return 2
 	}
@@ -125,7 +128,7 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "usage: love memory append <file.md> <text> --source <source> [--confidence high]")
 			return 2
 		}
-		entry, err := memory.Append(*repo, fs.Arg(0), fs.Arg(1), *source, *confidence, time.Now().UTC())
+		entry, err := memory.Append(*repo, fs.Arg(0), fs.Arg(1), *source, *confidence, time.Now())
 		if err != nil {
 			fmt.Fprintf(stderr, "memory append: %v\n", err)
 			return 1
@@ -149,7 +152,7 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, text)
 		return 0
 	case "check":
-		problems := memory.Check(*repo)
+		problems := append(memory.Check(*repo), memory.CheckBudget(*repo, *maxBytes)...)
 		if len(problems) != 0 {
 			for _, problem := range problems {
 				fmt.Fprintln(stderr, "ERROR: "+problem)
@@ -157,6 +160,27 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintf(stdout, "memory check ok: %s\n", *repo)
+		return 0
+	case "compact":
+		if *merge {
+			st, cross, err := memory.Consolidate(*repo, *dryRun)
+			if err != nil {
+				fmt.Fprintf(stderr, "memory consolidate: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stdout, "memory consolidate: exact %d, merged %d, cross-file %d\n", st.ExactDuplicates, st.MergedEntries, cross)
+		}
+		res, err := memory.Compact(*repo, memory.CompactOptions{MaxBytes: *maxBytes, OlderThan: *olderThan, DryRun: *dryRun})
+		if err != nil {
+			fmt.Fprintf(stderr, "memory compact: %v\n", err)
+			return 1
+		}
+		verb := "moved"
+		if *dryRun {
+			verb = "would move"
+		}
+		fmt.Fprintf(stdout, "memory compact: %s %d line(s), deduped %d, context %d -> %d bytes (budget %d) %s\n",
+			verb, res.Moved, res.Deduped, res.BytesBefore, res.BytesAfter, *maxBytes, strings.Join(res.ArchiveFiles, ","))
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown memory command %q\n", sub)

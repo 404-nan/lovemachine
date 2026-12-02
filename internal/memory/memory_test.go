@@ -155,3 +155,24 @@ func TestCheckValidatesLayoutAndSecrets(t *testing.T) {
 		t.Fatal("Check missed a secret in now.md")
 	}
 }
+
+func TestCheckIgnoresSlugButCatchesRealKey(t *testing.T) {
+	repo := t.TempDir()
+	if err := Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	slug := "- 2026-01-15: see /tmp/example/notes/server-task-2026-01-15-weekly-report.md\n"
+	if err := os.WriteFile(filepath.Join(repo, "topics", "errors.md"), []byte("# e\n"+slug), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if problems := Check(repo); len(problems) != 0 {
+		t.Fatalf("slug flagged: %v", problems)
+	}
+	key := "sk-" + "proj" + strings.Repeat("Ab3Xy9", 6)
+	if err := os.WriteFile(filepath.Join(repo, "topics", "errors.md"), []byte("# e\nkey "+key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if problems := Check(repo); len(problems) == 0 {
+		t.Fatal("real key not flagged")
+	}
+}

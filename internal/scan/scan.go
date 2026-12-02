@@ -1133,6 +1133,9 @@ func detectSecrets(body string) []Finding {
 			if overlaps(loc[0], loc[1], out) {
 				continue
 			}
+			if d.name == "openai_key" && inWordSlug(body, loc[0], loc[1]) {
+				continue
+			}
 			out = append(out, Finding{"secret", d.name, SeverityHigh, loc[0], loc[1]})
 		}
 	}
@@ -1217,4 +1220,23 @@ func detectInjection(body string) []Finding {
 		}
 	}
 	return out
+}
+
+// inWordSlug reports an "sk-" match that is really the tail of an ordinary
+// lower-case slug such as "server-task-2026-01-15": the match is glued
+// to a preceding letter and has no upper-case letter. Real keys carry mixed case.
+func inWordSlug(body string, start, end int) bool {
+	if start == 0 {
+		return false
+	}
+	prev := body[start-1]
+	if !(prev >= 'a' && prev <= 'z') {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if body[i] >= 'A' && body[i] <= 'Z' {
+			return false
+		}
+	}
+	return true
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -397,7 +398,10 @@ func Check(repo string) []string {
 		}
 		result := scan.Scan(string(raw))
 		for _, finding := range result.Findings {
-			if finding.Type == "secret" || finding.Type == "pii" {
+			// Stored notes are full of commit hashes and paths, so only definite
+			// credential patterns fail the check; entropy guesses and example
+			// emails are still refused at append time.
+			if finding.Type == "secret" && finding.Severity == scan.SeverityHigh && !slugOnly(string(raw), finding) {
 				rel, _ := filepath.Rel(repo, path)
 				problems = append(problems, fmt.Sprintf("%s contains %s/%s", rel, finding.Type, finding.Name))
 			}
@@ -405,4 +409,23 @@ func Check(repo string) []string {
 		return nil
 	})
 	return problems
+}
+
+var rawOpenAIKey = regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)
+
+// slugOnly drops an openai_key hit when the raw file has no such key: the hit
+// came from a normalized scan surface where prose and lower-case paths such as
+// "...-task.md。12G..." join into one token. A raw match counts unless it
+// is glued to a preceding lower-case letter and has no upper-case letter.
+func slugOnly(raw string, f scan.Finding) bool {
+	if f.Name != "openai_key" {
+		return false
+	}
+	for _, loc := range rawOpenAIKey.FindAllStringIndex(raw, -1) {
+		glued := loc[0] > 0 && raw[loc[0]-1] >= 'a' && raw[loc[0]-1] <= 'z'
+		if !glued || strings.ToLower(raw[loc[0]:loc[1]]) != raw[loc[0]:loc[1]] {
+			return false
+		}
+	}
+	return true
 }

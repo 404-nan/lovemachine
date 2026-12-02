@@ -242,3 +242,12 @@ func TestFindingsNeverContainSecretText(t *testing.T) {
 		}
 	}
 }
+
+func TestSlugEndingInSkIsNotAKey(t *testing.T) {
+	r := Scan("report: /tmp/example/notes/server-task-2026-01-15-weekly-report.md")
+	for _, f := range r.Findings {
+		if f.Name == "openai_key" {
+			t.Fatalf("slug flagged as key: %v", r.Findings)
+		}
+	}
+}
