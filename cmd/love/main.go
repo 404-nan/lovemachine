@@ -105,7 +105,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 func runMemory(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "memory command required: append context hook check compact")
+		fmt.Fprintln(stderr, "memory command required: append context hook check compact index recall")
 		return 2
 	}
 	sub := args[0]
@@ -118,7 +118,12 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 	olderThan := fs.Int("older-than", 0, "compact: also archive dated now.md lines older than N days")
 	dryRun := fs.Bool("dry-run", false, "compact: report without writing")
 	merge := fs.Bool("merge", false, "compact: also merge duplicate records across core/now/top-level/topic files")
-	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true}
+	indexPath := fs.String("index", "", "index/recall: index database path (default: user cache dir)")
+	budget := fs.Int("budget", 2000, "recall: maximum characters of memory lines to return")
+	limit := fs.Int("limit", 10, "recall: maximum lines to return")
+	minCov := fs.Float64("min-coverage", 0, "recall: drop lines sharing less than this share of the query's words (0 = off)")
+	asJSON := fs.Bool("json", false, "index/recall: print JSON")
+	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true, "index": true, "budget": true, "limit": true, "min-coverage": true}
 	if err := fs.Parse(normalizeFlagOrder(args[1:], valued)); err != nil {
 		return 2
 	}
@@ -181,6 +186,40 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "memory compact: %s %d line(s), deduped %d, context %d -> %d bytes (budget %d) %s\n",
 			verb, res.Moved, res.Deduped, res.BytesBefore, res.BytesAfter, *maxBytes, strings.Join(res.ArchiveFiles, ","))
+		return 0
+	case "index":
+		st, err := memory.RefreshIndex(*repo, *indexPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "memory index: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(st)
+			return 0
+		}
+		fmt.Fprintf(stdout, "memory index: %d file(s), reindexed %d, removed %d, %d line(s) -> %s\n", st.Files, st.Reindexed, st.Removed, st.Lines, st.Path)
+		return 0
+	case "recall":
+		if fs.NArg() == 0 {
+			fmt.Fprintln(stderr, "usage: love memory recall <query> [--budget 2000] [--limit 10] [--json]")
+			return 2
+		}
+		res, err := memory.Recall(*repo, strings.Join(fs.Args(), " "), memory.RecallOptions{IndexPath: *indexPath, Budget: *budget, Limit: *limit, MinCoverage: *minCov})
+		if err != nil {
+			fmt.Fprintf(stderr, "memory recall: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(res)
+			return 0
+		}
+		if res.NotFound {
+			fmt.Fprintln(stdout, "(not in memory)")
+			return 0
+		}
+		for _, h := range res.Hits {
+			fmt.Fprintf(stdout, "%s:%d: %s\n", h.File, h.Line, h.Text)
+		}
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown memory command %q\n", sub)
