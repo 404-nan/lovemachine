@@ -1,0 +1,10 @@
+[Unit]
+Description=Run LoveMachine nightly memory maintenance
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=10m
+
+[Install]
+WantedBy=timers.target
