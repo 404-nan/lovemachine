@@ -1,0 +1,9 @@
+[Unit]
+Description=LoveMachine nightly memory maintenance (no AI, no push)
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/lovemachine/nightly.env
+ExecStart=%h/.local/share/lovemachine/love-memory-nightly.sh
+Nice=10
+IOSchedulingClass=idle
