@@ -104,6 +104,13 @@ type memorySearchOut struct {
 	Hits []memory.SearchHit `json:"hits"`
 }
 
+type memoryRecallIn struct {
+	Repo   string `json:"repo,omitempty"`
+	Query  string `json:"query" jsonschema:"what to remember, in natural language (Japanese or English)"`
+	Budget int    `json:"budget,omitempty" jsonschema:"maximum characters of memory lines to return (default 2000)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"maximum lines (default 10)"`
+}
+
 type gitClaimIn struct {
 	Task   string `json:"task"`
 	AIKind string `json:"ai_kind,omitempty"`
@@ -221,6 +228,20 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 			return nil, memorySearchOut{}, err
 		}
 		return nil, memorySearchOut{Hits: hits}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_recall",
+		Description: "Recall the shared-memory lines most relevant to a natural-language question, within a character budget. Each hit names its file and line. not_found=true means the memory has no evidence: say so instead of guessing.",
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, ReadOnlyHint: true},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryRecallIn) (*mcp.CallToolResult, memory.RecallResult, error) {
+		_ = ctx
+		_ = req
+		res, err := memory.Recall(pick(in.Repo), in.Query, memory.RecallOptions{Budget: in.Budget, Limit: in.Limit})
+		if err != nil {
+			return nil, memory.RecallResult{}, err
+		}
+		return nil, res, nil
 	})
 
 	claims := gitsafety.NewClaimStore(stateDir)
