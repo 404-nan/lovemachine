@@ -12,7 +12,8 @@
 - `- YYYY-MM-DD: fact [source: ...; confidence: ...]` 形式の memory append
 - 秘密・PII・injectionを保存前に検査
 - append-onlyでhash chain付きのworklog
-- MCPからの `memory_append` / `memory_context` / `git_claim` / `git_release`
+- MCPからの `memory_append` / `memory_context` / `memory_recall` / `git_claim` / `git_release`
+- `love memory recall`: 質問に関係する行だけを文字数の予算内で返す（日本語は kagome で語に区切って索引。ADR 0003）
 - CLIのnamed lockとread/write path claim
 - SessionStart hook用JSON (`love memory hook`)
 

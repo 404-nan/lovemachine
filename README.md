@@ -80,7 +80,10 @@ love memory context --repo ~/agent-memory
 # 4. Check layout and scan markdown for secrets/PII
 love memory check --repo ~/agent-memory
 
-# 5. Write MCP client configuration (inspect first with --dry-run)
+# 5. Recall only the lines a question needs (index refreshes itself)
+love memory recall --repo ~/agent-memory --budget 1000 "what did we decide about memory?"
+
+# 6. Write MCP client configuration (inspect first with --dry-run)
 love sync-mcp --dry-run
 love sync-mcp
 ```
@@ -94,6 +97,8 @@ The stdio server currently exposes:
 - ten append-only worklog tools (`work_session_start`, `work_post`, `work_append_event`, state/inbox/digest/note/chain tools)
 - `memory_append` — standardized secret-scanned memory entries
 - `memory_context` — core/now memory context
+- `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; see ADR 0003)
+- `memory_list` / `memory_read` / `memory_search` — browse topic files
 - `git_claim` / `git_release` — local path-scope coordination claims
 
 The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
