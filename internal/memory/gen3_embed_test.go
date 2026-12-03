@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,5 +103,71 @@ func TestRecallDoesNotEmbedWhenCommandEmbedderIsUnset(t *testing.T) {
 	var model string
 	if err := db.QueryRow(`select v from meta where k='embed_model'`).Scan(&model); err == nil {
 		t.Fatalf("embed_model is set without LOVE_EMBED_CMD: %q", model)
+	}
+}
+
+type directionalEmbedder struct {
+	fakeEmbedder
+	passageCalls int
+	queryCalls   int
+}
+
+func (f *directionalEmbedder) EmbedPassages(texts []string) ([][]float32, error) {
+	f.passageCalls++
+	return f.Embed(texts)
+}
+
+func (f *directionalEmbedder) EmbedQuery(texts []string) ([][]float32, error) {
+	f.queryCalls++
+	return f.Embed(texts)
+}
+
+func TestRecallUsesPassageAndQueryEmbeddingsWhenEmbedderKnowsThem(t *testing.T) {
+	repo := t.TempDir()
+	idx := filepath.Join(t.TempDir(), "idx.db")
+	writeMem(t, repo, "facts.md", "- 2025-01-01: Atlas keeps the harbor lamp lit [source: test; confidence: high]\n")
+	fake := &directionalEmbedder{fakeEmbedder: fakeEmbedder{name: "model-a"}}
+	if _, err := Recall(repo, "beacon glowing", RecallOptions{IndexPath: idx, Embedder: fake}); err != nil {
+		t.Fatal(err)
+	}
+	if fake.passageCalls == 0 || fake.queryCalls == 0 {
+		t.Fatalf("passage/query embed methods were not used: passage=%d query=%d", fake.passageCalls, fake.queryCalls)
+	}
+}
+
+func TestCommandEmbedderJSONProtocolAndInputType(t *testing.T) {
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "captured.json")
+	script := filepath.Join(dir, "embed.sh")
+	body := fmt.Sprintf("#!/bin/sh\ncat > %s\nprintf '%%s\\n' '{\"vectors\":[[1,0]]}'\n", fmt.Sprintf("%q", capture))
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	embedder := CommandEmbedder{Command: fmt.Sprintf("%q", script), Model: "model-a"}
+	vectors, err := embedder.EmbedQuery([]string{"abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors) != 1 || len(vectors[0]) != 2 || vectors[0][0] != 1 {
+		t.Fatalf("vectors=%v", vectors)
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"texts":["abc"]`, `"model":"model-a"`, `"input_type":"query"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("captured request %s missing %s", raw, want)
+		}
+	}
+	if _, err := embedder.EmbedPassages([]string{"abc"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"input_type":"passage"`) {
+		t.Fatalf("passage request missing input_type: %s", raw)
 	}
 }

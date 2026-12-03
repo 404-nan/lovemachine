@@ -111,6 +111,33 @@ type memoryRecallIn struct {
 	Limit  int    `json:"limit,omitempty" jsonschema:"maximum lines (default 10)"`
 }
 
+type memoryRememberIn struct {
+	Repo       string `json:"repo,omitempty"`
+	File       string `json:"file"`
+	Text       string `json:"text"`
+	Source     string `json:"source"`
+	Confidence string `json:"confidence,omitempty"`
+}
+
+type memorySupersedeIn struct {
+	Repo   string       `json:"repo,omitempty"`
+	Refs   []memory.Ref `json:"refs,omitempty"`
+	File   string       `json:"file,omitempty"`
+	Line   int          `json:"line,omitempty"`
+	Expect string       `json:"expect,omitempty"`
+	By     string       `json:"by,omitempty"`
+}
+
+type memorySupersedeOut struct {
+	Changed []string `json:"changed"`
+}
+
+type memoryRelatedIn struct {
+	Repo  string `json:"repo,omitempty"`
+	Name  string `json:"name"`
+	Limit int    `json:"limit,omitempty"`
+}
+
 type gitClaimIn struct {
 	Task   string `json:"task"`
 	AIKind string `json:"ai_kind,omitempty"`
@@ -262,6 +289,68 @@ func AddLocalTools(server *mcp.Server, memoryRepo, stateDir string, lockRepo boo
 		res, err := memory.Recall(repo, in.Query, memory.RecallOptions{Budget: in.Budget, Limit: in.Limit})
 		if err != nil {
 			return nil, memory.RecallResult{}, err
+		}
+		return nil, res, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_remember",
+		Description: "Write one shared-memory fact without duplicating it. First check old lines with memory_recall; when replacing them, call memory_supersede.",
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: false, ReadOnlyHint: false},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryRememberIn) (*mcp.CallToolResult, memory.RememberResult, error) {
+		_ = ctx
+		_ = req
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memory.RememberResult{}, err
+		}
+		confidence := in.Confidence
+		if confidence == "" {
+			confidence = "medium"
+		}
+		res, err := memory.Remember(repo, in.File, in.Text, in.Source, confidence, time.Now())
+		if err != nil {
+			return nil, memory.RememberResult{}, err
+		}
+		return nil, res, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_supersede",
+		Description: "Mark old shared-memory lines as superseded or retracted after checking them with memory_recall. expect must match the current line exactly enough to prevent line-number accidents.",
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: false, ReadOnlyHint: false},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in memorySupersedeIn) (*mcp.CallToolResult, memorySupersedeOut, error) {
+		_ = ctx
+		_ = req
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memorySupersedeOut{}, err
+		}
+		refs := in.Refs
+		if len(refs) == 0 && in.File != "" {
+			refs = []memory.Ref{{File: in.File, Line: in.Line, Expect: in.Expect}}
+		}
+		changed, err := memory.Supersede(repo, refs, in.By, time.Now())
+		if err != nil {
+			return nil, memorySupersedeOut{}, err
+		}
+		return nil, memorySupersedeOut{Changed: changed}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "memory_related",
+		Description: "Read the newest shared-memory lines containing one name and the neighboring names on those lines.",
+		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, ReadOnlyHint: true},
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryRelatedIn) (*mcp.CallToolResult, memory.RelatedResult, error) {
+		_ = ctx
+		_ = req
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memory.RelatedResult{}, err
+		}
+		res, err := memory.Related(repo, in.Name, memory.RelatedOptions{Limit: in.Limit})
+		if err != nil {
+			return nil, memory.RelatedResult{}, err
 		}
 		return nil, res, nil
 	})

@@ -25,10 +25,23 @@ type CommandEmbedder struct {
 func (c CommandEmbedder) Name() string { return c.Model }
 
 func (c CommandEmbedder) Embed(texts []string) ([][]float32, error) {
+	return c.embedWithType(texts, "")
+}
+
+func (c CommandEmbedder) EmbedPassages(texts []string) ([][]float32, error) {
+	return c.embedWithType(texts, "passage")
+}
+
+func (c CommandEmbedder) EmbedQuery(texts []string) ([][]float32, error) {
+	return c.embedWithType(texts, "query")
+}
+
+func (c CommandEmbedder) embedWithType(texts []string, inputType string) ([][]float32, error) {
 	payload, err := json.Marshal(struct {
-		Texts []string `json:"texts"`
-		Model string   `json:"model"`
-	}{Texts: texts, Model: c.Model})
+		Texts     []string `json:"texts"`
+		Model     string   `json:"model"`
+		InputType string   `json:"input_type,omitempty"`
+	}{Texts: texts, Model: c.Model, InputType: inputType})
 	if err != nil {
 		return nil, err
 	}
@@ -50,6 +63,28 @@ func (c CommandEmbedder) Embed(texts []string) ([][]float32, error) {
 		return nil, fmt.Errorf("embed command returned %d vectors for %d texts", len(out.Vectors), len(texts))
 	}
 	return out.Vectors, nil
+}
+
+type passageEmbedder interface {
+	EmbedPassages([]string) ([][]float32, error)
+}
+
+type queryEmbedder interface {
+	EmbedQuery([]string) ([][]float32, error)
+}
+
+func embedPassages(embedder Embedder, texts []string) ([][]float32, error) {
+	if typed, ok := embedder.(passageEmbedder); ok {
+		return typed.EmbedPassages(texts)
+	}
+	return embedder.Embed(texts)
+}
+
+func embedQuery(embedder Embedder, texts []string) ([][]float32, error) {
+	if typed, ok := embedder.(queryEmbedder); ok {
+		return typed.EmbedQuery(texts)
+	}
+	return embedder.Embed(texts)
 }
 
 func EmbedderFromEnv() Embedder {
@@ -141,7 +176,7 @@ func ensureEmbeddings(db *sql.DB, embedder Embedder) error {
 		if len(ids) == 0 {
 			return nil
 		}
-		vectors, err := embedder.Embed(texts)
+		vectors, err := embedPassages(embedder, texts)
 		if err != nil {
 			return err
 		}
@@ -178,7 +213,7 @@ func vectorRank(db *sql.DB, embedder Embedder, query string) ([]int64, error) {
 	if err := ensureEmbeddings(db, embedder); err != nil {
 		return nil, err
 	}
-	vectors, err := embedder.Embed([]string{query})
+	vectors, err := embedQuery(embedder, []string{query})
 	if err != nil {
 		return nil, err
 	}

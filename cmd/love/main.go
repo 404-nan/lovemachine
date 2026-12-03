@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ usage: love <command> [flags]
 commands:
   serve          local stdio MCP server (worklog + memory + git claims)
   init           create a portable shared-memory repository
-  memory         memory commands: append context hook check compact
+  memory         memory commands: append remember supersede related context hook check compact index recall
   sync-mcp       write MCP client config for Claude Code, Codex, Gemini, and Devin CLI
   git            coordination commands: lock claim release heartbeat claims
   projector      build external-memory projection.json
@@ -105,9 +106,21 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func parseMemoryRef(s string) (string, int, error) {
+	idx := strings.LastIndex(s, ":")
+	if idx <= 0 || idx == len(s)-1 {
+		return "", 0, fmt.Errorf("reference must be file:line")
+	}
+	line, err := strconv.Atoi(s[idx+1:])
+	if err != nil || line < 1 {
+		return "", 0, fmt.Errorf("reference line must be a positive integer")
+	}
+	return filepath.ToSlash(s[:idx]), line, nil
+}
+
 func runMemory(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "memory command required: append context hook check compact index recall")
+		fmt.Fprintln(stderr, "memory command required: append remember supersede related context hook check compact index recall")
 		return 2
 	}
 	sub := args[0]
@@ -124,8 +137,10 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 	budget := fs.Int("budget", 2000, "recall: maximum characters of memory lines to return")
 	limit := fs.Int("limit", 10, "recall: maximum lines to return")
 	minCov := fs.Float64("min-coverage", 0, "recall: drop lines sharing less than this share of the query's words (0 = off)")
-	asJSON := fs.Bool("json", false, "index/recall: print JSON")
-	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true, "index": true, "budget": true, "limit": true, "min-coverage": true}
+	asJSON := fs.Bool("json", false, "index/recall/remember/supersede/related: print JSON")
+	expect := fs.String("expect", "", "supersede: text expected on the target line")
+	by := fs.String("by", "", "supersede: replacement file:line (empty means retracted)")
+	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true, "index": true, "budget": true, "limit": true, "min-coverage": true, "expect": true, "by": true}
 	if err := fs.Parse(normalizeFlagOrder(args[1:], valued)); err != nil {
 		return 2
 	}
@@ -141,6 +156,82 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(stdout, entry)
+		return 0
+	case "remember":
+		if fs.NArg() != 2 {
+			fmt.Fprintln(stderr, "usage: love memory remember <file.md> <text> --source <source> [--confidence high] [--json]")
+			return 2
+		}
+		res, err := memory.Remember(*repo, fs.Arg(0), fs.Arg(1), *source, *confidence, time.Now())
+		if err != nil {
+			fmt.Fprintf(stderr, "memory remember: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(res)
+			return 0
+		}
+		fmt.Fprintf(stdout, "action: %s\n", res.Action)
+		if res.Entry != "" {
+			fmt.Fprintln(stdout, res.Entry)
+		}
+		if res.Match != nil {
+			fmt.Fprintf(stdout, "match: %s:%d: %s\n", res.Match.File, res.Match.Line, res.Match.Text)
+		}
+		for _, similar := range res.Similar {
+			fmt.Fprintf(stdout, "similar: %s:%d: %s\n", similar.File, similar.Line, similar.Text)
+		}
+		return 0
+	case "supersede":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "usage: love memory supersede <file:line> --expect <text> [--by <file:line>] [--json]")
+			return 2
+		}
+		file, line, err := parseMemoryRef(fs.Arg(0))
+		if err != nil {
+			fmt.Fprintf(stderr, "memory supersede: %v\n", err)
+			return 2
+		}
+		changed, err := memory.Supersede(*repo, []memory.Ref{{File: file, Line: line, Expect: *expect}}, *by, time.Now())
+		if err != nil {
+			fmt.Fprintf(stderr, "memory supersede: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"changed": changed})
+			return 0
+		}
+		for _, line := range changed {
+			fmt.Fprintln(stdout, line)
+		}
+		return 0
+	case "related":
+		if fs.NArg() != 1 {
+			fmt.Fprintln(stderr, "usage: love memory related <name> [--limit 20] [--json]")
+			return 2
+		}
+		res, err := memory.Related(*repo, fs.Arg(0), memory.RelatedOptions{IndexPath: *indexPath, Limit: *limit})
+		if err != nil {
+			fmt.Fprintf(stderr, "memory related: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(res)
+			return 0
+		}
+		if res.NotFound {
+			fmt.Fprintln(stdout, "(not in memory)")
+			return 0
+		}
+		for _, line := range res.Lines {
+			fmt.Fprintf(stdout, "%s:%d: %s\n", line.File, line.Line, line.Text)
+		}
+		if len(res.Neighbors) != 0 {
+			fmt.Fprintln(stdout, "neighbors:")
+			for _, neighbor := range res.Neighbors {
+				fmt.Fprintf(stdout, "- %s (%d)\n", neighbor.Name, neighbor.Count)
+			}
+		}
 		return 0
 	case "context":
 		text, err := memory.Context(*repo, *maxBytes)

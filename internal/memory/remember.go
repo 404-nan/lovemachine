@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -232,16 +231,4 @@ func Supersede(repo string, refs []Ref, by string, when time.Time) ([]string, er
 		}
 	}
 	return out, nil
-}
-
-func parseFileLineRef(s string) (string, int, error) {
-	idx := strings.LastIndex(s, ":")
-	if idx <= 0 || idx == len(s)-1 {
-		return "", 0, fmt.Errorf("reference must be file:line")
-	}
-	var line int
-	if _, err := fmt.Sscanf(s[idx+1:], "%d", &line); err != nil {
-		return "", 0, fmt.Errorf("reference line: %w", err)
-	}
-	return filepath.ToSlash(s[:idx]), line, nil
 }
