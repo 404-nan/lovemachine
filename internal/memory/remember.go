@@ -51,7 +51,7 @@ func rememberCandidates(repo, text string) ([]rememberCandidate, *RecallHit, err
 	var candidates []rememberCandidate
 	var noop *RecallHit
 	for _, hit := range recalled.Hits {
-		hitNames, err := entityNames(hit.Text)
+		hitNames, err := entityNames(factText(hit.Text))
 		if err != nil {
 			return nil, nil, err
 		}

@@ -331,7 +331,7 @@ func addFile(tx *sql.Tx, repo, rel string) error {
 		if _, err := tx.Exec(`insert into s(rowid,body) values(?,?)`, id, strings.Join(words, " ")); err != nil {
 			return err
 		}
-		names, err := entityNames(line)
+		names, err := entityNames(factText(line))
 		if err != nil {
 			return err
 		}
