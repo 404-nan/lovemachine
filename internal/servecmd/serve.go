@@ -295,7 +295,7 @@ func AddLocalTools(server *mcp.Server, memoryRepo, stateDir string, lockRepo boo
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "memory_remember",
-		Description: "Write one shared-memory fact without duplicating it. First check old lines with memory_recall; when replacing them, call memory_supersede.",
+		Description: "Write one shared-memory fact without duplicating it. 先に memory_recall で古い行を確かめ、置き換えるなら memory_supersede を呼ぶ。",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: false, ReadOnlyHint: false},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryRememberIn) (*mcp.CallToolResult, memory.RememberResult, error) {
 		_ = ctx
@@ -317,7 +317,7 @@ func AddLocalTools(server *mcp.Server, memoryRepo, stateDir string, lockRepo boo
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "memory_supersede",
-		Description: "Mark old shared-memory lines as superseded or retracted after checking them with memory_recall. expect must match the current line exactly enough to prevent line-number accidents.",
+		Description: "Mark old shared-memory lines as superseded or retracted. 先に memory_recall で古い行を確かめ、置き換えるなら memory_supersede を呼ぶ。 expect must match the current line enough to prevent line-number accidents.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: false, ReadOnlyHint: false},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memorySupersedeIn) (*mcp.CallToolResult, memorySupersedeOut, error) {
 		_ = ctx

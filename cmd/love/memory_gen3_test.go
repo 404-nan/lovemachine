@@ -93,3 +93,31 @@ func TestMemoryGen3CLIRememberSupersedeRelated(t *testing.T) {
 		t.Fatalf("related lines=%+v", related.Lines)
 	}
 }
+
+func TestMemoryRelatedCLIDefaultLimitIsTwenty(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "memory")
+	t.Setenv("LOVEMACHINE_STATE_DIR", t.TempDir())
+	if err := memory.Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	var lines strings.Builder
+	for i := 1; i <= 12; i++ {
+		lines.WriteString("- 2025-01-01: Atlas note ")
+		lines.WriteString(strconv.Itoa(i))
+		lines.WriteString(" [source: test; confidence: high]\n")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "topics/decisions.md"), []byte(lines.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errout := runMemoryCLI(t, "related", "--repo", repo, "--json", "Atlas")
+	if code != 0 {
+		t.Fatalf("related exit=%d stderr=%s", code, errout)
+	}
+	var related memory.RelatedResult
+	if err := json.Unmarshal([]byte(out), &related); err != nil {
+		t.Fatal(err)
+	}
+	if len(related.Lines) != 12 {
+		t.Fatalf("default related limit returned %d lines, want all 12 (default 20)", len(related.Lines))
+	}
+}

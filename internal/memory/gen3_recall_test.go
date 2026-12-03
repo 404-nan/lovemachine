@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func runGit(t *testing.T, repo string, extraEnv []string, args ...string) {
@@ -103,5 +104,25 @@ func TestRecallEntityRankFindsProperNounWithDifferentWords(t *testing.T) {
 	}
 	if len(res.Hits) == 0 || !strings.Contains(res.Hits[0].Text, "灯台の鍵") {
 		t.Fatalf("entity-only line must be first, got %+v", res.Hits)
+	}
+}
+
+func TestRecallTreatsUncommittedGitLinesAsWrittenToday(t *testing.T) {
+	repo := t.TempDir()
+	idx := filepath.Join(t.TempDir(), "idx.db")
+	runGit(t, repo, nil, "init")
+	writeMem(t, repo, "facts.md", "- 2025-01-01: Atlas orbit color is red [source: test; confidence: high]\n")
+	commitAll(t, repo, "2025-01-01T12:00:00+00:00")
+	writeMem(t, repo, "facts.md", "- 2025-01-01: Atlas orbit color is red [source: test; confidence: high]\n- 2025-01-01: Atlas orbit color is blue [source: test; confidence: high]\n")
+	res, err := Recall(repo, "Atlas orbit color", RecallOptions{IndexPath: idx, Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) == 0 || !strings.Contains(res.Hits[0].Text, "blue") {
+		t.Fatalf("uncommitted blue line must be first, got %+v", res.Hits)
+	}
+	today := dateInt(time.Now())
+	if res.Hits[0].Date != today {
+		t.Fatalf("uncommitted line effective date=%d, want today %d", res.Hits[0].Date, today)
 	}
 }

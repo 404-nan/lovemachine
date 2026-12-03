@@ -142,3 +142,16 @@ func TestSupersedeExpectMismatchWritesNothing(t *testing.T) {
 		t.Fatal("expect mismatch changed the memory file")
 	}
 }
+
+func TestSupersedeLeavesStrikethroughRetiredLineUnchanged(t *testing.T) {
+	repo := t.TempDir()
+	writeMem(t, repo, "notes.md", "# Notes\n- ~~Atlas old note~~\n")
+	when := time.Date(2025, 2, 3, 12, 0, 0, 0, time.UTC)
+	changed, err := Supersede(repo, []Ref{{File: "notes.md", Line: 2, Expect: "Atlas old note"}}, "notes.md:9", when)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changed) != 1 || changed[0] != "- ~~Atlas old note~~" {
+		t.Fatalf("strikethrough line changed: %+v", changed)
+	}
+}

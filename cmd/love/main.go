@@ -210,7 +210,13 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "usage: love memory related <name> [--limit 20] [--json]")
 			return 2
 		}
-		res, err := memory.Related(*repo, fs.Arg(0), memory.RelatedOptions{IndexPath: *indexPath, Limit: *limit})
+		relatedLimit := 20
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "limit" {
+				relatedLimit = *limit
+			}
+		})
+		res, err := memory.Related(*repo, fs.Arg(0), memory.RelatedOptions{IndexPath: *indexPath, Limit: relatedLimit})
 		if err != nil {
 			fmt.Fprintf(stderr, "memory related: %v\n", err)
 			return 1

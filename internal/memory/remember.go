@@ -137,7 +137,7 @@ var (
 )
 
 func markRetiredLine(line, marker string) (string, error) {
-	if retiredMark.MatchString(line) {
+	if isRetiredLine(line) {
 		return line, nil
 	}
 	if loc := standardEntryPrefix.FindStringSubmatchIndex(line); loc != nil {
