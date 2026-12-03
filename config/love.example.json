@@ -2,7 +2,12 @@
   "state_dir": "/var/lib/love",
   "gateway": {
     "listen": "127.0.0.1:8420",
-    "admin_listen": "127.0.0.1:8422"
+    "admin_listen": "127.0.0.1:8422",
+    "public_url": "https://my-machine.example.ts.net",
+    "memory_repo": "/var/lib/love/memory",
+    "token": "env:LOVE_GATEWAY_TOKEN",
+    "owner_passphrase": "env:LOVE_OWNER_PASSPHRASE",
+    "think_command": "/usr/local/bin/love-think"
   },
   "memory_facade": {
     "listen": "127.0.0.1:8421",

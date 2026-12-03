@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/404-nan/lovemachine/internal/gateway"
 	"github.com/404-nan/lovemachine/internal/gitsafety"
 	"github.com/404-nan/lovemachine/internal/mcpconfig"
 	"github.com/404-nan/lovemachine/internal/memfacade"
@@ -33,6 +34,7 @@ commands:
   git            coordination commands: lock claim release heartbeat claims
   projector      build external-memory projection.json
   memory-facade  read-only memory projection server (localhost only)
+  gateway        one remote MCP entry for any AI: serve (OAuth or token) and card
   help           show this message
 `
 
@@ -417,6 +419,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return projector.Run(args[1:], stderr)
 	case "memory-facade":
 		return memfacade.Run(args[1:], stderr)
+	case "gateway":
+		return gateway.Run(args[1:], stdout, stderr)
 	case "version":
 		fmt.Fprintln(stdout, "love 0.1.0-dev")
 		return 0

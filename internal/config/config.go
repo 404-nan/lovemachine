@@ -18,6 +18,16 @@ type Config struct {
 	Gateway struct {
 		Listen      string `json:"listen"`
 		AdminListen string `json:"admin_listen"`
+		// PublicURL は外から見える https の起点（OAuth の issuer と resource に使う）。
+		PublicURL string `json:"public_url,omitempty"`
+		// MemoryRepo は gateway が読む共有記憶リポジトリ。上書きは不可。
+		MemoryRepo string `json:"memory_repo,omitempty"`
+		// Token は固定 bearer（env:NAME 参照のみ）。Kiro・Devin・Manus など header を送れる所向け。
+		Token string `json:"token,omitempty"`
+		// OwnerPassphrase は OAuth 承認画面の合言葉（env:NAME 参照のみ）。空なら OAuth を出さない。
+		OwnerPassphrase string `json:"owner_passphrase,omitempty"`
+		// ThinkCommand は「深く考えて」を受けるコマンドの絶対パス。質問は stdin、答えは stdout。
+		ThinkCommand string `json:"think_command,omitempty"`
 	} `json:"gateway"`
 
 	MemoryFacade struct {

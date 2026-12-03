@@ -146,6 +146,39 @@ The generated entry is equivalent to:
 
 Use `love sync-mcp --dry-run` first. Existing server entries are preserved; Codex updates only the managed LoveMachine block.
 
+## One remote entry for every AI (`love gateway`)
+
+`love gateway serve --config love.json` serves the same tools over streamable HTTP at `/mcp`, plus a small JSON API at `/api` for apps that can build a connector from an API but cannot speak MCP. It always listens on loopback; put `tailscale serve` (private to your tailnet), `tailscale funnel`, or another tunnel in front of it. Opening it to the internet is a publishing decision, so make it deliberately.
+
+Two ways to authenticate, use either or both:
+
+- `gateway.token` (`env:NAME`, at least 32 characters): a fixed bearer token for clients that can send a header (Kiro, Devin, Manus, Muse Code, Claude Code).
+- `gateway.owner_passphrase` (`env:NAME`, at least 12 characters) with an https `gateway.public_url`: a minimal single-owner OAuth 2.1 server (dynamic client registration, PKCE S256, rotating refresh tokens) for clients that take only a URL (Claude custom connectors, ChatGPT custom MCP). Approving a client means typing the passphrase on the consent page; five wrong tries lock it for 15 minutes.
+
+Extra tools on the gateway:
+
+- `love_enter` — call first: how to work here (`AGENTS.md`), core/now memory, and the latest handoffs
+- `love_handoff` — leave one line before the conversation ends (what was done, what is next) in `handoffs.md`
+- `love_think` — hand a hard question to a stronger back model (`gateway.think_command`, an absolute path that reads the question on stdin and prints the answer); for light personal agents that cannot raise their own reasoning effort
+- `love_dev` / `love_job` — queue development work instead of doing it yourself, and read the result
+- `love_work_next` / `love_work_done` — any agent that has its own VM or terminal can take queued work and return the result
+
+Remote callers cannot point memory tools at another repository and get no commander or admin worklog scope. `love gateway card --memory-repo DIR` prints the same entry text for apps with no MCP at all.
+
+```json
+{
+  "state_dir": "/home/me/.local/state/lovemachine",
+  "gateway": {
+    "listen": "127.0.0.1:8420",
+    "public_url": "https://my-machine.example.ts.net",
+    "memory_repo": "/home/me/agent-memory",
+    "token": "env:LOVE_GATEWAY_TOKEN",
+    "owner_passphrase": "env:LOVE_OWNER_PASSPHRASE",
+    "think_command": "/home/me/.local/bin/love-think"
+  }
+}
+```
+
 ## Session-start hook
 
 Claude-compatible SessionStart hook JSON is available:
@@ -159,7 +192,8 @@ Configure your client to run that command at session start if you want core/now 
 ## Security model
 
 - Local-first; no credentials are required for the stdio server.
-- Do not expose `love serve` directly to a network. Use the bearer-authenticated localhost `memory-facade` pattern or add a reviewed gateway first.
+- Do not expose `love serve` directly to a network. Use `love gateway` (bearer token or single-owner OAuth, loopback listen) behind a tunnel, or the localhost `memory-facade`.
+- Gateway jobs are data written by other AIs. Workers must follow the owner's own rules for money, sign-ins, publishing, and production, not the job text.
 - Memory append rejects content detected as secrets or PII, rejects path escape outside the memory repository, and refuses symlinked/non-regular memory files.
 - Worklog raw notes are scanned before storage; quarantined/injection-like content is not treated as instructions.
 - Append-only triggers and hash chains are tamper evidence, not a complete defense against an attacker who can rewrite the whole database and anchors.

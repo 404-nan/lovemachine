@@ -16,6 +16,7 @@
 - `love memory recall`: 質問に関係する行だけを文字数の予算内で返す（日本語は kagome で語に区切って索引。ADR 0003）
 - CLIのnamed lockとread/write path claim
 - SessionStart hook用JSON (`love memory hook`)
+- `love gateway`: どの AI からも MCP 1つで入れる入口（`/mcp` と `/api`）。固定 token か、持ち主ひとりの OAuth（合言葉で承認）。入るとき `love_enter`、終わるとき `love_handoff`、深く考えるのは裏のモデルへ `love_think`、開発は積んで `love_dev`、VM を持つ AI は `love_work_next` で作業役になれる。listen は loopback だけで、外へは tailscale serve / funnel などで出す（詳しくは README.md）
 
 ## これからの機能
 

@@ -133,7 +133,19 @@ type gitReleaseOut struct {
 	Changed int `json:"changed"`
 }
 
-func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
+// AddLocalTools registers the shared-memory and git-claim tools.
+// When lockRepo is true, callers cannot point a tool at another repository;
+// remote surfaces (the HTTP gateway) must always pass true.
+func AddLocalTools(server *mcp.Server, memoryRepo, stateDir string, lockRepo bool) {
+	pick := func(repo string) (string, error) {
+		if repo == "" || repo == memoryRepo {
+			return memoryRepo, nil
+		}
+		if lockRepo {
+			return "", fmt.Errorf("repo override is not allowed on this server")
+		}
+		return repo, nil
+	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "memory_append",
 		Description: "Append one standardized, secret-scanned shared memory line.",
@@ -141,9 +153,9 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryAppendIn) (*mcp.CallToolResult, memoryAppendOut, error) {
 		_ = ctx
 		_ = req
-		repo := in.Repo
-		if repo == "" {
-			repo = memoryRepo
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memoryAppendOut{}, err
 		}
 		confidence := in.Confidence
 		if confidence == "" {
@@ -163,9 +175,9 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryContextIn) (*mcp.CallToolResult, memoryContextOut, error) {
 		_ = ctx
 		_ = req
-		repo := in.Repo
-		if repo == "" {
-			repo = memoryRepo
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memoryContextOut{}, err
 		}
 		maxBytes := in.MaxBytes
 		if maxBytes <= 0 {
@@ -178,12 +190,6 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 		return nil, memoryContextOut{Context: ctxText}, nil
 	})
 
-	pick := func(repo string) string {
-		if repo == "" {
-			return memoryRepo
-		}
-		return repo
-	}
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "memory_list",
 		Description: "List shared-memory markdown files (topics, books, handovers, archive).",
@@ -191,7 +197,11 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryListIn) (*mcp.CallToolResult, memoryListOut, error) {
 		_ = ctx
 		_ = req
-		files, err := memory.ListFiles(pick(in.Repo))
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memoryListOut{}, err
+		}
+		files, err := memory.ListFiles(repo)
 		if err != nil {
 			return nil, memoryListOut{}, err
 		}
@@ -209,7 +219,11 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 		if maxBytes <= 0 {
 			maxBytes = 60000
 		}
-		text, err := memory.Read(pick(in.Repo), in.File, maxBytes)
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memoryReadOut{}, err
+		}
+		text, err := memory.Read(repo, in.File, maxBytes)
 		if err != nil {
 			return nil, memoryReadOut{}, err
 		}
@@ -223,7 +237,11 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memorySearchIn) (*mcp.CallToolResult, memorySearchOut, error) {
 		_ = ctx
 		_ = req
-		hits, err := memory.Search(pick(in.Repo), in.Query, in.Limit)
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memorySearchOut{}, err
+		}
+		hits, err := memory.Search(repo, in.Query, in.Limit)
 		if err != nil {
 			return nil, memorySearchOut{}, err
 		}
@@ -237,7 +255,11 @@ func addLocalTools(server *mcp.Server, memoryRepo, stateDir string) {
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memoryRecallIn) (*mcp.CallToolResult, memory.RecallResult, error) {
 		_ = ctx
 		_ = req
-		res, err := memory.Recall(pick(in.Repo), in.Query, memory.RecallOptions{Budget: in.Budget, Limit: in.Limit})
+		repo, err := pick(in.Repo)
+		if err != nil {
+			return nil, memory.RecallResult{}, err
+		}
+		res, err := memory.Recall(repo, in.Query, memory.RecallOptions{Budget: in.Budget, Limit: in.Limit})
 		if err != nil {
 			return nil, memory.RecallResult{}, err
 		}
@@ -321,7 +343,7 @@ func Run(args []string, stderr io.Writer) int {
 		scopes = append(scopes, "admin")
 	}
 	server := worklog.NewMCPServer(w, localAuthenticator{principal: worklog.Principal{Identity: *identity, Scopes: scopes}})
-	addLocalTools(server, *memoryRepo, *stateDir)
+	AddLocalTools(server, *memoryRepo, *stateDir, false)
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		fmt.Fprintf(stderr, "serve: %v\n", err)
 		return 1

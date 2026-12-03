@@ -1,0 +1,355 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/404-nan/lovemachine/internal/scan"
+)
+
+// Job は「深く考えて」と「開発して」の受付票。
+// 開発の票は queue → taken → done と動き、どの AI でも作業役として取れる。
+type Job struct {
+	ID       string    `json:"id"`
+	Kind     string    `json:"kind"` // think | dev
+	From     string    `json:"from"`
+	Title    string    `json:"title"`
+	Request  string    `json:"request"`
+	Status   string    `json:"status"` // queued | running | taken | done | failed
+	Worker   string    `json:"worker,omitempty"`
+	Result   string    `json:"result,omitempty"`
+	Error    string    `json:"error,omitempty"`
+	Created  time.Time `json:"created"`
+	Updated  time.Time `json:"updated"`
+	Deadline time.Time `json:"deadline,omitempty"`
+}
+
+var jobIDPattern = regexp.MustCompile(`^j-[0-9]{8}-[A-Za-z0-9_-]{10}$`)
+
+const (
+	maxRequestBytes = 32 << 10
+	maxResultBytes  = 128 << 10
+	thinkTimeout    = 20 * time.Minute
+	maxThinking     = 2
+	takenStale      = 6 * time.Hour
+)
+
+type jobStore struct {
+	mu       sync.Mutex
+	dir      string
+	now      func() time.Time
+	thinkCmd string
+	running  int
+	runCtx   context.Context
+}
+
+func newJobStore(stateDir, thinkCmd string, now func() time.Time) (*jobStore, error) {
+	dir := filepath.Join(stateDir, "gateway-jobs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if thinkCmd != "" && !filepath.IsAbs(thinkCmd) {
+		return nil, fmt.Errorf("think_command must be an absolute path")
+	}
+	return &jobStore{dir: dir, now: now, thinkCmd: thinkCmd, runCtx: context.Background()}, nil
+}
+
+func (s *jobStore) path(id string) string { return filepath.Join(s.dir, id+".json") }
+
+func (s *jobStore) saveLocked(j *Job) error {
+	j.Updated = s.now()
+	raw, err := json.MarshalIndent(j, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.path(j.ID) + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path(j.ID))
+}
+
+func (s *jobStore) loadLocked(id string) (*Job, error) {
+	if !jobIDPattern.MatchString(id) {
+		return nil, fmt.Errorf("invalid job id")
+	}
+	raw, err := os.ReadFile(s.path(id))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("no such job %s", id)
+		}
+		return nil, err
+	}
+	var j Job
+	if err := json.Unmarshal(raw, &j); err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+// cleanText は依頼文を検査する。秘密や指示の注入らしきものは受け付けない。
+func cleanText(label, text string, limit int) (string, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", fmt.Errorf("%s is empty", label)
+	}
+	if len(text) > limit {
+		return "", fmt.Errorf("%s is longer than %d bytes", label, limit)
+	}
+	res := scan.Scan(text)
+	for _, f := range res.Findings {
+		if f.Type == "secret" || f.Type == "pii" {
+			return "", fmt.Errorf("%s contains %s/%s; send a safe reference instead", label, f.Type, f.Name)
+		}
+	}
+	return text, nil
+}
+
+func (s *jobStore) newJob(kind, from, title, request string) (*Job, error) {
+	req, err := cleanText("request", request, maxRequestBytes)
+	if err != nil {
+		return nil, err
+	}
+	title = strings.Join(strings.Fields(title), " ")
+	if title == "" {
+		title = firstLine(req, 60)
+	}
+	if len([]rune(title)) > 120 {
+		title = string([]rune(title)[:120])
+	}
+	now := s.now()
+	return &Job{
+		ID:      "j-" + now.Format("20060102") + "-" + randomToken(8)[:10],
+		Kind:    kind,
+		From:    from,
+		Title:   title,
+		Request: req,
+		Status:  "queued",
+		Created: now,
+	}, nil
+}
+
+func firstLine(s string, n int) string {
+	line := strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
+	if r := []rune(line); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return line
+}
+
+// SubmitThink は裏のモデルに考えさせる票を作って走らせる。
+func (s *jobStore) SubmitThink(from, question, extra string) (*Job, error) {
+	if s.thinkCmd == "" {
+		return nil, errors.New("deep thinking is not configured on this love (gateway.think_command is empty)")
+	}
+	body := question
+	if strings.TrimSpace(extra) != "" {
+		body = question + "\n\n---\n" + extra
+	}
+	j, err := s.newJob("think", from, "", body)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if s.running >= maxThinking {
+		s.mu.Unlock()
+		return nil, errors.New("two deep-thinking jobs are already running; try again after one finishes")
+	}
+	s.running++
+	j.Status = "running"
+	j.Deadline = s.now().Add(thinkTimeout)
+	if err := s.saveLocked(j); err != nil {
+		s.running--
+		s.mu.Unlock()
+		return nil, err
+	}
+	s.mu.Unlock()
+	go s.runThink(*j)
+	return j, nil
+}
+
+func (s *jobStore) runThink(j Job) {
+	ctx, cancel := context.WithTimeout(s.runCtx, thinkTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, s.thinkCmd)
+	cmd.Stdin = strings.NewReader(j.Request)
+	var out, errb limitedBuffer
+	out.limit, errb.limit = maxResultBytes, 4<<10
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	runErr := cmd.Run()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running--
+	cur, err := s.loadLocked(j.ID)
+	if err != nil {
+		return
+	}
+	switch {
+	case ctx.Err() == context.DeadlineExceeded:
+		cur.Status, cur.Error = "failed", "timed out after 20 minutes"
+	case runErr != nil:
+		cur.Status, cur.Error = "failed", strings.TrimSpace("think command failed: "+runErr.Error()+" "+firstLine(errb.String(), 200))
+	default:
+		cur.Status, cur.Result = "done", strings.TrimSpace(out.String())
+		if out.truncated {
+			cur.Result += "\n\n[truncated]"
+		}
+	}
+	_ = s.saveLocked(cur)
+}
+
+type limitedBuffer struct {
+	bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := b.limit - b.Len(); room < len(p) {
+		if room > 0 {
+			b.Buffer.Write(p[:room])
+		}
+		b.truncated = true
+		return n, nil
+	}
+	b.Buffer.Write(p)
+	return n, nil
+}
+
+// SubmitDev は開発の依頼を受付箱に積む。実行はしない。
+func (s *jobStore) SubmitDev(from, title, request string) (*Job, error) {
+	j, err := s.newJob("dev", from, title, request)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return j, s.saveLocked(j)
+}
+
+func (s *jobStore) Get(id string) (*Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked(id)
+}
+
+func (s *jobStore) listLocked() ([]*Job, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []*Job
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		j, err := s.loadLocked(strings.TrimSuffix(name, ".json"))
+		if err != nil {
+			continue
+		}
+		jobs = append(jobs, j)
+	}
+	sort.Slice(jobs, func(a, b int) bool { return jobs[a].Created.Before(jobs[b].Created) })
+	return jobs, nil
+}
+
+// List は新しい順に最大 limit 件の票を返す。
+func (s *jobStore) List(limit int) ([]*Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobs, err := s.listLocked()
+	if err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 20
+	}
+	out := make([]*Job, 0, limit)
+	for i := len(jobs) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, jobs[i])
+	}
+	return out, nil
+}
+
+// TakeNext は一番古い開発依頼を worker に渡す。長く止まった票は取り直せる。
+func (s *jobStore) TakeNext(worker string) (*Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobs, err := s.listLocked()
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	for _, j := range jobs {
+		if j.Kind != "dev" {
+			continue
+		}
+		if j.Status == "queued" || (j.Status == "taken" && now.Sub(j.Updated) > takenStale) {
+			j.Status, j.Worker = "taken", worker
+			if err := s.saveLocked(j); err != nil {
+				return nil, err
+			}
+			return j, nil
+		}
+	}
+	return nil, nil
+}
+
+// Finish は作業役が結果を返す。取った本人だけが閉じられる。
+func (s *jobStore) Finish(id, worker, result string, failed bool) (*Job, error) {
+	res, err := cleanText("result", result, maxResultBytes)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, err := s.loadLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	if j.Kind != "dev" || j.Status != "taken" {
+		return nil, fmt.Errorf("job %s is %s, not taken", id, j.Status)
+	}
+	if j.Worker != worker {
+		return nil, fmt.Errorf("job %s was taken by another worker", id)
+	}
+	if failed {
+		j.Status, j.Error = "failed", res
+	} else {
+		j.Status, j.Result = "done", res
+	}
+	return j, s.saveLocked(j)
+}
+
+// Wait は票が終わるか wait が尽きるまで待つ。
+func (s *jobStore) Wait(ctx context.Context, id string, wait time.Duration) (*Job, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		j, err := s.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		if j.Status == "done" || j.Status == "failed" || time.Now().After(deadline) {
+			return j, nil
+		}
+		select {
+		case <-ctx.Done():
+			return j, nil
+		case <-time.After(time.Second):
+		}
+	}
+}

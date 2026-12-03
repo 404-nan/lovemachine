@@ -1,0 +1,23 @@
+# ADR 0004: One remote entry for every AI
+
+Status: accepted
+
+## Context
+
+The owner uses many agents: Claude (app and Claude Code), Kiro, Devin, and personal agents such as Muse, Cue, and dots. Each should reach the same memory, rules, and work queue by adding one MCP server. The clients differ:
+
+- Claude custom connectors take a URL and authenticate with OAuth or nothing; fixed headers are a limited beta.
+- Kiro, Devin, Manus, and Muse Code take a URL plus headers (and OAuth).
+- Some personal agents cannot raise their own reasoning effort, and some have a VM where a CLI can run.
+
+## Decision
+
+- `love gateway serve` serves the stdio tool set over streamable HTTP, listening on loopback only. Exposure is a separate, explicit step (tailnet-only `tailscale serve`, or a public tunnel).
+- Authentication is a fixed bearer token, a built-in single-owner OAuth 2.1 server (DCR, PKCE S256, rotating refresh tokens, passphrase consent with lockout), or both. A gateway with neither refuses to start. Only token hashes are stored.
+- Remote principals get `read` and `worklog_write` only, and memory tools are locked to the configured repository.
+- New tools: `love_enter` (entry text), `love_handoff` (one line per conversation in `handoffs.md`), `love_think` (a configured back-model command, async with optional wait), `love_dev` / `love_job` (a file-backed queue), and `love_work_next` / `love_work_done` (any agent with a VM or terminal can act as a worker). Request and result text is scanned for secrets.
+- A small JSON API mirrors the new tools for apps that build connectors from HTTP APIs.
+
+## Consequences
+
+One process holds the OAuth state, the job queue, and the worklog, so the gateway runs on one machine. Job text is written by other agents and is data: workers apply the owner's own rules, not the request, for money, sign-ins, publishing, and production. Think jobs run whatever `think_command` points at; keep that command tool-less.
