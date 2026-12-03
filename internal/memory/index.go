@@ -352,6 +352,7 @@ type RecallOptions struct {
 	// MinCoverage, when > 0, drops hits whose Coverage is below it, so a question
 	// the memory cannot answer comes back NotFound instead of loosely related lines.
 	MinCoverage float64
+	Embedder    Embedder
 }
 
 type recallCandidate struct {
@@ -587,6 +588,17 @@ func Recall(repo, query string, opt RecallOptions) (RecallResult, error) {
 	if err != nil {
 		return out, err
 	}
+	embedder := opt.Embedder
+	if embedder == nil {
+		embedder = EmbedderFromEnv()
+	}
+	var vector []int64
+	if embedder != nil {
+		vector, err = vectorRank(db, embedder, query)
+		if err != nil {
+			return out, err
+		}
+	}
 	qwords, err := contentWords(query)
 	if err != nil {
 		return out, err
@@ -603,7 +615,7 @@ func Recall(repo, query string, opt RecallOptions) (RecallResult, error) {
 	for _, w := range qnames {
 		qnameSet[w] = true
 	}
-	fused := rrf(trig, word, name)
+	fused := rrf(trig, word, name, vector)
 	if len(fused) > 30 {
 		fused = fused[:30]
 	}
