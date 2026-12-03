@@ -226,7 +226,11 @@ func validateEntryText(text, source, confidence string) error {
 	if !confidences[confidence] {
 		return errors.New("confidence must be low, medium, or high")
 	}
-	result := scan.Scan(cleanText + " " + cleanSource)
+	return rejectUnsafeMemoryText(cleanText + " " + cleanSource)
+}
+
+func rejectUnsafeMemoryText(text string) error {
+	result := scan.Scan(text)
 	for _, finding := range result.Findings {
 		if finding.Type == "pii" || finding.Type == "secret" || finding.Severity == scan.SeverityHigh {
 			return fmt.Errorf("memory entry contains %s/%s; write only a safe reference", finding.Type, finding.Name)
