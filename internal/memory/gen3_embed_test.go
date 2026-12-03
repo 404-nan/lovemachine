@@ -1,8 +1,10 @@
 package memory
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -169,5 +171,65 @@ func TestCommandEmbedderJSONProtocolAndInputType(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"input_type":"passage"`) {
 		t.Fatalf("passage request missing input_type: %s", raw)
+	}
+}
+
+func TestFastembedScriptModelFlagAndE5Prefix(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is not available")
+	}
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "captured.json")
+	stub := `import json
+import os
+
+class TextEmbedding:
+    def __init__(self, model_name):
+        self.model_name = model_name
+    def embed(self, texts):
+        with open(os.environ["FASTEMBED_STUB_CAPTURE"], "w") as f:
+            json.dump({"model": self.model_name, "texts": list(texts)}, f)
+        return [[1.0, 0.0] for _ in texts]
+`
+	if err := os.WriteFile(filepath.Join(dir, "fastembed.py"), []byte(stub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join("..", "..", "contrib", "embed", "fastembed_embed.py")
+	cmd := exec.Command(python, script, "--model", "sentence-transformers/e5-test")
+	cmd.Stdin = strings.NewReader(`{"texts":["alpha","beta"],"model":"payload-model","input_type":"query"}`)
+	cmd.Env = append(os.Environ(),
+		"PYTHONPATH="+dir+string(os.PathListSeparator)+os.Getenv("PYTHONPATH"),
+		"FASTEMBED_STUB_CAPTURE="+capture,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("fastembed script failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), `"vectors"`) {
+		t.Fatalf("fastembed script output lacks vectors: %s", out)
+	}
+	raw, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Model string   `json:"model"`
+		Texts []string `json:"texts"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Model != "sentence-transformers/e5-test" {
+		t.Fatalf("--model did not override payload model: %q", got.Model)
+	}
+	want := []string{"query: alpha", "query: beta"}
+	if len(got.Texts) != len(want) {
+		t.Fatalf("embedded texts=%v", got.Texts)
+	}
+	for i := range want {
+		if got.Texts[i] != want[i] {
+			t.Fatalf("embedded texts=%v, want %v", got.Texts, want)
+		}
 	}
 }

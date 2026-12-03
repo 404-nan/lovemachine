@@ -97,11 +97,37 @@ The stdio server currently exposes:
 - ten append-only worklog tools (`work_session_start`, `work_post`, `work_append_event`, state/inbox/digest/note/chain tools)
 - `memory_append` — standardized secret-scanned memory entries
 - `memory_context` — core/now memory context
-- `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; see ADR 0003)
+- `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; newer written dates, entity matches, explicit retirement, read-time supersede, and optional local embeddings are part of the ranking; see ADR 0005)
+- `memory_remember` / `memory_supersede` — add one fact only when it is not already present, and mark replaced or retracted lines without rewriting history
+- `memory_related` — follow one entity name to its newest lines and neighboring names
 - `memory_list` / `memory_read` / `memory_search` — browse topic files
 - `git_claim` / `git_release` — local path-scope coordination claims
 
 The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
+
+## Optional local memory embeddings
+
+Memory recall works without embeddings by default. To add the semantic rank, keep a local embedding command on the same machine and set both variables before starting the CLI or MCP server:
+
+```sh
+export LOVE_EMBED_CMD="python3 /path/to/contrib/embed/fastembed_embed.py"
+export LOVE_EMBED_MODEL="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+```
+
+`contrib/embed/fastembed_embed.py` uses the local `fastembed` Python package. It downloads its model only on first use; memory text is not sent to an external service. e5-family models receive the required `query: ` and `passage: ` prefixes automatically. Use `--model` on the script (and the same `LOVE_EMBED_MODEL`) to choose another local model.
+
+The write-side helpers are also available in the CLI:
+
+```sh
+love memory remember topics/decisions.md \
+  "Use local memory embeddings" \
+  --source "design review" --confidence high --repo ~/agent-memory
+love memory supersede topics/decisions.md:12 \
+  --expect "Use local memory embeddings" --repo ~/agent-memory
+love memory related lovemachine --repo ~/agent-memory
+```
+
+`remember` reports near duplicates instead of writing them again. `supersede` refuses to write when `--expect` does not match the current line, so a shifted line number does not retire the wrong fact. Omit `--by` to mark a line as retracted.
 
 ## CLI coordination examples
 

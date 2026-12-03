@@ -12,7 +12,7 @@
 - `- YYYY-MM-DD: fact [source: ...; confidence: ...]` 形式の memory append
 - 秘密・PII・injectionを保存前に検査
 - append-onlyでhash chain付きのworklog
-- MCPからの `memory_append` / `memory_context` / `memory_recall` / `git_claim` / `git_release`
+- MCPからの `memory_append` / `memory_context` / `memory_recall` / `memory_remember` / `memory_supersede` / `memory_related` / `git_claim` / `git_release`
 - `love memory recall`: 質問に関係する行だけを文字数の予算内で返す（日本語は kagome で語に区切って索引。ADR 0003）
 - CLIのnamed lockとread/write path claim
 - SessionStart hook用JSON (`love memory hook`)
@@ -56,6 +56,12 @@ love sync-mcp
 ```
 
 `sync-mcp` は Claude Code、Codex、Gemini CLI、Devin CLI に `love serve` を stdio MCP server として登録します。stdioはローカル専用で、ネットワーク口は開きません。
+
+## 記憶の第3世代
+
+`memory_recall` は文字と語に加えて、行が書かれた日・名前の索引・明示の退避印・読むときの置き換え判定を使います。`memory_remember` は似た行を返し、重複は書きません。`memory_supersede` は `expect` が今の行と合わないときは何も書かず、古い事実へ `[superseded YYYY-MM-DD]` または `[retracted YYYY-MM-DD]` を付けます。`memory_related` は名前から新しい行と隣の名前をたどります。
+
+意味の見方は既定では動きません。使うときだけ、同じ機械の埋め込みコマンドを `LOVE_EMBED_CMD` と `LOVE_EMBED_MODEL` で指定します。`contrib/embed/fastembed_embed.py` はローカルの fastembed を使い、モデルの初回取得だけネットワークを使います。
 
 ## 安全の約束
 

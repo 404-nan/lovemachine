@@ -13,7 +13,7 @@ def fail(message):
 
 def main():
     parser = argparse.ArgumentParser(description="fastembed JSON stdin/stdout embedder for love")
-    parser.add_argument("--model", default=None, help="fastembed model name used when the JSON input has no model")
+    parser.add_argument("--model", default=None, help="fastembed model name; overrides the model field in JSON input")
     args = parser.parse_args()
 
     try:
@@ -23,7 +23,7 @@ def main():
     texts = payload.get("texts")
     if not isinstance(texts, list) or not all(isinstance(text, str) for text in texts):
         return fail("input must contain texts as a list of strings")
-    model = payload.get("model") or args.model or DEFAULT_MODEL
+    model = args.model or payload.get("model") or DEFAULT_MODEL
     input_type = payload.get("input_type") or "passage"
     if input_type not in ("query", "passage"):
         return fail("input_type must be query or passage")
