@@ -20,11 +20,10 @@ import (
 )
 
 // The recall index is a rebuildable cache next to the Markdown source of truth.
-// It keeps two full-text views of every memory line:
-//   - t: SQLite FTS5 trigram over the raw line (exact substrings, any script)
-//   - s: SQLite FTS5 unicode61 over Japanese content words (kagome, IPA dictionary)
-// Recall fuses both rankings (reciprocal rank fusion), nudges newer dated lines
-// forward, and fills the answer up to a character budget.
+// It keeps text, content-word, and entity views of every memory line.
+// Recall fuses the rankings (reciprocal rank fusion), nudges newer effective-date
+// lines forward, retires explicitly marked lines, and fills the answer up to a
+// character budget.
 
 // RecallHit is one memory line returned by Recall.
 type RecallHit struct {
@@ -32,8 +31,11 @@ type RecallHit struct {
 	Line  int     `json:"line"`
 	Text  string  `json:"text"`
 	Score float64 `json:"score"`
+	Date  int     `json:"date,omitempty"`
 	// Coverage is the share of the query's content words found in this line (0..1).
-	Coverage float64 `json:"coverage"`
+	Coverage     float64 `json:"coverage"`
+	Retired      bool    `json:"retired,omitempty"`
+	SupersededBy string  `json:"superseded_by,omitempty"`
 }
 
 // RecallResult is the answer to one recall query.
@@ -55,7 +57,7 @@ type IndexStats struct {
 	Path      string `json:"path"`
 }
 
-const indexSchemaVersion = "1"
+const indexSchemaVersion = "2"
 
 var (
 	tokOnce sync.Once
@@ -137,29 +139,43 @@ func openIndex(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`create table if not exists meta(k text primary key, v text)`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("index schema: %w", err)
+	}
+	var v string
+	_ = db.QueryRow(`select v from meta where k='schema'`).Scan(&v)
+	if v != indexSchemaVersion {
+		for _, q := range []string{
+			`drop table if exists t`,
+			`drop table if exists s`,
+			`drop table if exists ent`,
+			`drop table if exists vec`,
+			`drop table if exists lines`,
+			`drop table if exists files`,
+			`insert or replace into meta(k,v) values('schema','` + indexSchemaVersion + `')`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				db.Close()
+				return nil, err
+			}
+		}
+	}
 	stmts := []string{
-		`create table if not exists meta(k text primary key, v text)`,
 		`create table if not exists files(path text primary key, mtime integer, size integer)`,
-		`create table if not exists lines(id integer primary key, file text, line integer, text text, date integer)`,
+		`create table if not exists lines(id integer primary key, file text, line integer, text text, date integer, wdate integer)`,
 		`create index if not exists lines_file on lines(file)`,
 		`create virtual table if not exists t using fts5(body, tokenize='trigram')`,
 		`create virtual table if not exists s using fts5(body, tokenize='unicode61')`,
+		`create table if not exists ent(name text, id integer)`,
+		`create index if not exists ent_name on ent(name)`,
+		`create index if not exists ent_id on ent(id)`,
+		`create table if not exists vec(id integer primary key, v blob)`,
 	}
 	for _, q := range stmts {
 		if _, err := db.Exec(q); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("index schema: %w", err)
-		}
-	}
-	var v string
-	_ = db.QueryRow(`select v from meta where k='schema'`).Scan(&v)
-	if v != indexSchemaVersion {
-		for _, q := range []string{`delete from files`, `delete from lines`, `delete from t`, `delete from s`,
-			`insert or replace into meta(k,v) values('schema','` + indexSchemaVersion + `')`} {
-			if _, err := db.Exec(q); err != nil {
-				db.Close()
-				return nil, err
-			}
 		}
 	}
 	return db, nil
@@ -267,6 +283,8 @@ func dropFile(tx *sql.Tx, rel string) error {
 	for _, q := range []string{
 		`delete from t where rowid in (select id from lines where file=?)`,
 		`delete from s where rowid in (select id from lines where file=?)`,
+		`delete from ent where id in (select id from lines where file=?)`,
+		`delete from vec where id in (select id from lines where file=?)`,
 		`delete from lines where file=?`,
 	} {
 		if _, err := tx.Exec(q, rel); err != nil {
@@ -277,16 +295,28 @@ func dropFile(tx *sql.Tx, rel string) error {
 }
 
 func addFile(tx *sql.Tx, repo, rel string) error {
-	data, err := os.ReadFile(filepath.Join(repo, rel))
+	path := filepath.Join(repo, rel)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	for i, line := range strings.Split(string(data), "\n") {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	lines := strings.Split(string(data), "\n")
+	wdates := blameLineDates(repo, rel, len(lines))
+	for i, line := range lines {
 		line = strings.TrimRight(line, "\r")
 		if utf8.RuneCountInString(strings.TrimSpace(line)) < 3 {
 			continue
 		}
-		res, err := tx.Exec(`insert into lines(file,line,text,date) values(?,?,?,?)`, rel, i+1, line, lineDate(line))
+		wdate := wdates[i]
+		writtenDate := lineDate(line)
+		if wdate == 0 && writtenDate == 0 {
+			wdate = dateInt(info.ModTime())
+		}
+		res, err := tx.Exec(`insert into lines(file,line,text,date,wdate) values(?,?,?,?,?)`, rel, i+1, line, writtenDate, wdate)
 		if err != nil {
 			return err
 		}
@@ -301,6 +331,15 @@ func addFile(tx *sql.Tx, repo, rel string) error {
 		if _, err := tx.Exec(`insert into s(rowid,body) values(?,?)`, id, strings.Join(words, " ")); err != nil {
 			return err
 		}
+		names, err := entityNames(line)
+		if err != nil {
+			return err
+		}
+		for _, name := range names {
+			if _, err := tx.Exec(`insert into ent(name,id) values(?,?)`, name, id); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -313,6 +352,204 @@ type RecallOptions struct {
 	// MinCoverage, when > 0, drops hits whose Coverage is below it, so a question
 	// the memory cannot answer comes back NotFound instead of loosely related lines.
 	MinCoverage float64
+}
+
+type recallCandidate struct {
+	id    int64
+	score float64
+	hit   RecallHit
+	date  int
+	names map[string]bool
+	words map[string]bool
+}
+
+func effectiveLineDate(date, wdate int) int {
+	if wdate > date {
+		return wdate
+	}
+	return date
+}
+
+func lineEntityNames(db *sql.DB, id int64) (map[string]bool, error) {
+	rows, err := db.Query(`select name from ent where id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		out[name] = true
+	}
+	return out, rows.Err()
+}
+
+type entityLineScore struct {
+	score float64
+	date  int
+}
+
+func nameRank(db *sql.DB, query string) ([]int64, error) {
+	qnames, err := entityNames(query)
+	if err != nil {
+		return nil, err
+	}
+	if len(qnames) == 0 {
+		return nil, nil
+	}
+	var total int
+	if err := db.QueryRow(`select count(*) from lines`).Scan(&total); err != nil {
+		return nil, err
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	scores := map[int64]*entityLineScore{}
+	for _, name := range qnames {
+		var df int
+		if err := db.QueryRow(`select count(distinct id) from ent where name=?`, name).Scan(&df); err != nil {
+			return nil, err
+		}
+		if df == 0 || df*100 > total*8 {
+			continue
+		}
+		rows, err := db.Query(`select ent.id, lines.date, lines.wdate from ent join lines on lines.id=ent.id where ent.name=?`, name)
+		if err != nil {
+			return nil, err
+		}
+		points := 1 + 1/float64(1+df)
+		for rows.Next() {
+			var id int64
+			var date, wdate int
+			if err := rows.Scan(&id, &date, &wdate); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			cur := scores[id]
+			if cur == nil {
+				cur = &entityLineScore{}
+				scores[id] = cur
+			}
+			cur.score += points
+			cur.date = effectiveLineDate(date, wdate)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	ids := make([]int64, 0, len(scores))
+	for id := range scores {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := scores[ids[i]], scores[ids[j]]
+		if a.score != b.score {
+			return a.score > b.score
+		}
+		if a.date != b.date {
+			return a.date > b.date
+		}
+		return ids[i] < ids[j]
+	})
+	if len(ids) > 30 {
+		ids = ids[:30]
+	}
+	return ids, nil
+}
+
+func entityDF(db *sql.DB, name string) (int, error) {
+	var df int
+	err := db.QueryRow(`select count(distinct id) from ent where name=?`, name).Scan(&df)
+	return df, err
+}
+
+func sharedEntityNames(a, b map[string]bool) []string {
+	var out []string
+	for name := range a {
+		if b[name] {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sharedNameCountsForSupersede(db *sql.DB, shared []string, qnames map[string]bool, totalLines int) (bool, error) {
+	if len(shared) == 0 {
+		return false, nil
+	}
+	if len(qnames) > 0 {
+		for _, name := range shared {
+			if qnames[name] {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, name := range shared {
+		df, err := entityDF(db, name)
+		if err != nil {
+			return false, err
+		}
+		if totalLines > 0 && df*100 <= totalLines {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type supersedeEdge struct {
+	older int
+	newer int
+}
+
+func applySupersedes(db *sql.DB, cands []recallCandidate, qnames map[string]bool, totalLines int) error {
+	var edges []supersedeEdge
+	for ai := range cands {
+		for bi := range cands {
+			if ai == bi {
+				continue
+			}
+			a, b := cands[ai], cands[bi]
+			if b.date <= a.date || daysApart(a.date, b.date) < 1 {
+				continue
+			}
+			shared := sharedEntityNames(a.names, b.names)
+			ok, err := sharedNameCountsForSupersede(db, shared, qnames, totalLines)
+			if err != nil {
+				return err
+			}
+			if !ok || jaccard(a.words, b.words) < 0.15 {
+				continue
+			}
+			edges = append(edges, supersedeEdge{older: ai, newer: bi})
+		}
+	}
+	sort.Slice(edges, func(i, j int) bool {
+		a, b := cands[edges[i].newer], cands[edges[j].newer]
+		if a.date != b.date {
+			return a.date < b.date
+		}
+		return a.id < b.id
+	})
+	best := map[int]int{}
+	for _, edge := range edges {
+		if cands[edge.older].score >= cands[edge.newer].score {
+			cands[edge.newer].score = cands[edge.older].score + 0.000001
+		}
+		prev, ok := best[edge.older]
+		if !ok || cands[edge.newer].date > cands[prev].date || cands[edge.newer].date == cands[prev].date && cands[edge.newer].score > cands[prev].score {
+			best[edge.older] = edge.newer
+		}
+	}
+	for older, newer := range best {
+		cands[older].hit.SupersededBy = fmt.Sprintf("%s:%d", cands[newer].hit.File, cands[newer].hit.Line)
+	}
+	return nil
 }
 
 func quoteFTS(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
@@ -346,6 +583,10 @@ func Recall(repo, query string, opt RecallOptions) (RecallResult, error) {
 	if err != nil {
 		return out, err
 	}
+	name, err := nameRank(db, query)
+	if err != nil {
+		return out, err
+	}
 	qwords, err := contentWords(query)
 	if err != nil {
 		return out, err
@@ -354,23 +595,39 @@ func Recall(repo, query string, opt RecallOptions) (RecallResult, error) {
 	for _, w := range qwords {
 		qset[w] = true
 	}
-	fused := rrf(trig, word)
+	qnames, err := entityNames(query)
+	if err != nil {
+		return out, err
+	}
+	qnameSet := map[string]bool{}
+	for _, w := range qnames {
+		qnameSet[w] = true
+	}
+	fused := rrf(trig, word, name)
 	if len(fused) > 30 {
 		fused = fused[:30]
 	}
-	type cand struct {
-		id    int64
-		score float64
-		hit   RecallHit
-		date  int
-	}
-	cands := make([]cand, 0, len(fused))
+	cands := make([]recallCandidate, 0, len(fused))
 	maxDate := 0
 	for r, id := range fused {
-		var c cand
-		c.id = id
-		c.score = 1.0 / float64(60+r+1)
-		if err := db.QueryRow(`select file,line,text,date from lines where id=?`, id).Scan(&c.hit.File, &c.hit.Line, &c.hit.Text, &c.date); err != nil {
+		c := recallCandidate{id: id, score: 1.0 / float64(60+r+1)}
+		var textDate, wdate int
+		if err := db.QueryRow(`select file,line,text,date,wdate from lines where id=?`, id).Scan(&c.hit.File, &c.hit.Line, &c.hit.Text, &textDate, &wdate); err != nil {
+			return out, err
+		}
+		c.date = effectiveLineDate(textDate, wdate)
+		c.hit.Date = c.date
+		c.hit.Retired = isRetiredLine(c.hit.Text)
+		c.names, err = lineEntityNames(db, id)
+		if err != nil {
+			return out, err
+		}
+		nameList := make([]string, 0, len(c.names))
+		for n := range c.names {
+			nameList = append(nameList, n)
+		}
+		c.words, err = contentWordSetExcludingNames(c.hit.Text, nameList)
+		if err != nil {
 			return out, err
 		}
 		if c.date > maxDate {
@@ -384,13 +641,24 @@ func Recall(repo, query string, opt RecallOptions) (RecallResult, error) {
 		if cands[i].date == 0 {
 			continue
 		}
-		gap := float64(maxDate-cands[i].date) / 10000 * 12
+		gap := float64(daysApart(maxDate, cands[i].date)) / 365
 		if gap > 1 {
 			gap = 1
 		}
 		cands[i].score += 0.004 * (1 - gap)
 	}
+	var totalLines int
+	_ = db.QueryRow(`select count(*) from lines`).Scan(&totalLines)
+	if err := applySupersedes(db, cands, qnameSet, totalLines); err != nil {
+		return out, err
+	}
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].hit.Retired != cands[j].hit.Retired {
+			return !cands[i].hit.Retired
+		}
+		return false
+	})
 
 	used := 0
 	for _, c := range cands {
