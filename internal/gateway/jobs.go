@@ -43,6 +43,7 @@ const (
 	thinkTimeout    = 20 * time.Minute
 	maxThinking     = 2
 	takenStale      = 6 * time.Hour
+	thinkStale      = 30 * time.Minute
 )
 
 type jobStore struct {
@@ -148,11 +149,10 @@ func firstLine(s string, n int) string {
 	return line
 }
 
-// SubmitThink は裏のモデルに考えさせる票を作って走らせる。
+// SubmitThink は裏のモデルに考えさせる票を作る。
+// think_command があればここで走らせる。無ければ票を積み、
+// `love gateway worker` などの作業役（強いモデルのある機械）が拾って答える。
 func (s *jobStore) SubmitThink(from, question, extra string) (*Job, error) {
-	if s.thinkCmd == "" {
-		return nil, errors.New("deep thinking is not configured on this love (gateway.think_command is empty)")
-	}
 	body := question
 	if strings.TrimSpace(extra) != "" {
 		body = question + "\n\n---\n" + extra
@@ -162,6 +162,10 @@ func (s *jobStore) SubmitThink(from, question, extra string) (*Job, error) {
 		return nil, err
 	}
 	s.mu.Lock()
+	if s.thinkCmd == "" {
+		defer s.mu.Unlock()
+		return j, s.saveLocked(j)
+	}
 	if s.running >= maxThinking {
 		s.mu.Unlock()
 		return nil, errors.New("two deep-thinking jobs are already running; try again after one finishes")
@@ -285,8 +289,18 @@ func (s *jobStore) List(limit int) ([]*Job, error) {
 	return out, nil
 }
 
-// TakeNext は一番古い開発依頼を worker に渡す。長く止まった票は取り直せる。
-func (s *jobStore) TakeNext(worker string) (*Job, error) {
+// TakeNext は kind（dev か think）の一番古い票を worker に渡す。長く止まった票は取り直せる。
+func (s *jobStore) TakeNext(worker, kind string) (*Job, error) {
+	if kind == "" {
+		kind = "dev"
+	}
+	if kind != "dev" && kind != "think" {
+		return nil, fmt.Errorf("kind must be dev or think, not %q", kind)
+	}
+	stale := takenStale
+	if kind == "think" {
+		stale = thinkStale
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	jobs, err := s.listLocked()
@@ -295,10 +309,10 @@ func (s *jobStore) TakeNext(worker string) (*Job, error) {
 	}
 	now := s.now()
 	for _, j := range jobs {
-		if j.Kind != "dev" {
+		if j.Kind != kind {
 			continue
 		}
-		if j.Status == "queued" || (j.Status == "taken" && now.Sub(j.Updated) > takenStale) {
+		if j.Status == "queued" || (j.Status == "taken" && now.Sub(j.Updated) > stale) {
 			j.Status, j.Worker = "taken", worker
 			if err := s.saveLocked(j); err != nil {
 				return nil, err
@@ -321,7 +335,7 @@ func (s *jobStore) Finish(id, worker, result string, failed bool) (*Job, error) 
 	if err != nil {
 		return nil, err
 	}
-	if j.Kind != "dev" || j.Status != "taken" {
+	if j.Status != "taken" {
 		return nil, fmt.Errorf("job %s is %s, not taken", id, j.Status)
 	}
 	if j.Worker != worker {

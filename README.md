@@ -163,6 +163,8 @@ Extra tools on the gateway:
 - `love_dev` / `love_job` — queue development work instead of doing it yourself, and read the result
 - `love_work_next` / `love_work_done` — any agent that has its own VM or terminal can take queued work and return the result
 
+Run the gateway on a machine that is always on, and let a stronger machine help only while it is up. With no `think_command`, `love_think` queues the question; `love gateway worker --url URL --think-command PATH` (token in `LOVE_GATEWAY_TOKEN`) takes those jobs one at a time and answers them on its own machine. The worker only talks https, or http on loopback such as an ssh tunnel, so the token never crosses a network in the clear. Agents with a VM can also take think jobs with `love_work_next` and `kind: "think"`.
+
 Remote callers cannot point memory tools at another repository and get no commander or admin worklog scope. `love gateway card --memory-repo DIR` prints the same entry text for apps with no MCP at all.
 
 ```json

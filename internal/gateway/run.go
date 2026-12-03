@@ -13,10 +13,12 @@ import (
 	"github.com/404-nan/lovemachine/internal/config"
 )
 
-const runUsage = `usage: love gateway <serve|card> [flags]
+const runUsage = `usage: love gateway <serve|worker|card> [flags]
 
-  serve --config love.json   remote MCP (/mcp) and JSON API (/api) for any AI
-  card  --memory-repo DIR    print the paste-in text for apps without MCP
+  serve  --config love.json   remote MCP (/mcp) and JSON API (/api) for any AI
+  worker --url URL --think-command PATH
+                              answer queued deep-thinking jobs while this machine is up
+  card   --memory-repo DIR    print the paste-in text for apps without MCP
 `
 
 // Run は `love gateway` の CLI 入口。
@@ -28,6 +30,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:], stderr)
+	case "worker":
+		return runWorker(args[1:], stderr)
 	case "card":
 		return runCard(args[1:], stdout, stderr)
 	default:

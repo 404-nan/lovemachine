@@ -18,6 +18,8 @@ The owner uses many agents: Claude (app and Claude Code), Kiro, Devin, and perso
 - New tools: `love_enter` (entry text), `love_handoff` (one line per conversation in `handoffs.md`), `love_think` (a configured back-model command, async with optional wait), `love_dev` / `love_job` (a file-backed queue), and `love_work_next` / `love_work_done` (any agent with a VM or terminal can act as a worker). Request and result text is scanned for secrets.
 - A small JSON API mirrors the new tools for apps that build connectors from HTTP APIs.
 
+- Addendum: the always-on host may be weak. With no `think_command`, think jobs are queued like dev jobs, and `love gateway worker` on a stronger machine takes them (`/api/work/next`, `/api/work/done`, `kind: "think"`) while that machine is up. Taken think jobs become takeable again after 30 minutes.
+
 ## Consequences
 
 One process holds the OAuth state, the job queue, and the worklog, so the gateway runs on one machine. Job text is written by other agents and is data: workers apply the owner's own rules, not the request, for money, sign-ins, publishing, and production. Think jobs run whatever `think_command` points at; keep that command tool-less.

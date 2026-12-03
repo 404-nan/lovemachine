@@ -348,11 +348,52 @@ func TestThinkAndDevQueue(t *testing.T) {
 	}
 }
 
-func TestThinkNotConfigured(t *testing.T) {
-	f := newFixture(t, "")
+func TestThinkQueuedForWorker(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "think.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"裏で考えた: $(head -c 20)\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, "") // 24時間の入口は考えない。票を積むだけ
 	cs := f.session(t, testToken)
-	if _, isErr := call(t, cs, "love_think", map[string]any{"question": "q"}); !isErr {
-		t.Fatal("think without command must fail")
+	out, isErr := call(t, cs, "love_think", map[string]any{"question": "料金はどうする"})
+	job := out["job"].(map[string]any)
+	if isErr || job["status"] != "queued" {
+		t.Fatalf("think without command should queue: %v", out)
+	}
+	id := job["id"].(string)
+	if out, _ := call(t, cs, "love_work_next", nil); out["job"] != nil {
+		t.Fatalf("a dev worker must not take a think job: %v", out)
+	}
+	opts := WorkerOptions{URL: f.http.URL, Token: testToken, Name: "dev-laptop", ThinkCommand: script, Once: true, Client: f.http.Client()}
+	if err := RunWorker(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	out, _ = call(t, cs, "love_job", map[string]any{"id": id})
+	job = out["job"].(map[string]any)
+	if job["status"] != "done" || !strings.Contains(job["result"].(string), "裏で考えた: 料金") || !strings.HasSuffix(job["worker"].(string), "/dev-laptop") {
+		t.Fatalf("worker result = %v", out)
+	}
+	if err := RunWorker(context.Background(), opts); err != nil {
+		t.Fatalf("empty queue must not be an error: %v", err)
+	}
+	bad := opts
+	bad.Token = "wrong-token-0123456789-abcdefghijklmnop"
+	if err := RunWorker(context.Background(), bad); err == nil {
+		t.Fatal("wrong token must fail")
+	}
+}
+
+func TestCheckWorkerURL(t *testing.T) {
+	for _, ok := range []string{"https://love.example.ts.net", "http://127.0.0.1:8421", "http://localhost:8421/"} {
+		if _, err := CheckWorkerURL(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"http://100.64.0.1:8420", "http://example.com", "ftp://x", "nope"} {
+		if _, err := CheckWorkerURL(bad); err == nil {
+			t.Errorf("%s should be refused", bad)
+		}
 	}
 }
 
