@@ -153,6 +153,12 @@ func (f *routeFixture) readback(t *testing.T, id, wantStatus string, secrets ...
 func TestRouteRejectsOtherCombinations(t *testing.T) {
 	f := newRouteFixture(t)
 	bad := []m{
+		{"assignee": ""},
+		{"hermes_patrol": false},
+		{"assignee": "", "hermes_patrol": false},
+		{"assignee": nil},
+		{"hermes_patrol": nil},
+		{"assignee": nil, "hermes_patrol": nil},
 		{"assignee": "hermes"},
 		{"hermes_patrol": true},
 		{"assignee": "hermes", "hermes_patrol": false},
@@ -188,9 +194,19 @@ func TestRouteRejectsOtherCombinations(t *testing.T) {
 	if strings.Contains(string(raw), `"id"`) {
 		t.Fatalf("rejected submissions must not queue anything: %s", raw)
 	}
-	// 明示の既定値は通常どおり通る
-	if code, _, raw := f.post(t, "/dev", m{"request": "legacy", "assignee": "", "hermes_patrol": false}); code != 200 {
-		t.Fatalf("explicit defaults refused: %s", raw)
+}
+
+func TestRouteBadSelectorDoesNotTakeGenericJob(t *testing.T) {
+	f := newRouteFixture(t)
+	id := f.submit(t, m{})
+	for _, bad := range []m{{"hermes_patrol": false}, {"assignee": ""}, {"assignee": nil}, {"hermes_patrol": nil}} {
+		if code, _, raw := f.post(t, "/work/next", bad); code != http.StatusBadRequest {
+			t.Errorf("take %v = %d %s, want 400", bad, code, raw)
+		}
+		f.readback(t, id, "queued")
+	}
+	if got, _, _ := f.take(t, m{}); got != id {
+		t.Fatalf("ordinary take = %s, want %s", got, id)
 	}
 }
 
@@ -489,6 +505,16 @@ func TestRouteLeaseSurvivesRestart(t *testing.T) {
 func TestRouteViaMCPTools(t *testing.T) {
 	f := newFixture(t, "")
 	cs := f.session(t, testToken)
+
+	for _, args := range []m{{"hermes_patrol": false}, {"assignee": ""}, {"assignee": nil}, {"hermes_patrol": nil}} {
+		if _, isErr := call(t, cs, "love_work_next", args); !isErr {
+			t.Errorf("love_work_next accepted %v", args)
+		}
+		args["request"] = "patrol the repo"
+		if _, isErr := call(t, cs, "love_dev", args); !isErr {
+			t.Errorf("love_dev accepted %v", args)
+		}
+	}
 
 	out, isErr := call(t, cs, "love_dev", map[string]any{"request": "patrol the repo", "assignee": "hermes"})
 	if !isErr {

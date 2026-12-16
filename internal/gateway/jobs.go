@@ -57,16 +57,16 @@ const routeHermes = "hermes"
 func (j *Job) routed() bool  { return j.Assignee == routeHermes && j.HermesPatrol }
 func (j *Job) generic() bool { return j.Assignee == "" && !j.HermesPatrol }
 
-// parseRoute は指定を検査する。通常（空, false）か、hermes かつ patrol の2通りだけを認め、
+// parseRoute は指定を検査する。両方省略か、hermes かつ patrol の2通りだけを認め、
 // 他の組み合わせは全部断る。
-func parseRoute(assignee string, patrol bool) (routed bool, err error) {
+func parseRoute(assignee *string, patrol *bool) (routed bool, err error) {
 	switch {
-	case assignee == "" && !patrol:
+	case assignee == nil && patrol == nil:
 		return false, nil
-	case assignee == routeHermes && patrol:
+	case assignee != nil && patrol != nil && *assignee == routeHermes && *patrol:
 		return true, nil
 	}
-	return false, fmt.Errorf("assignee %q with hermes_patrol=%v is not allowed; use both assignee=\"hermes\" and hermes_patrol=true, or neither", assignee, patrol)
+	return false, errors.New("use both assignee=\"hermes\" and hermes_patrol=true, or omit both")
 }
 
 var jobIDPattern = regexp.MustCompile(`^j-[0-9]{8}-[A-Za-z0-9_-]{10}$`)
@@ -271,7 +271,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 
 // SubmitDev は開発の依頼を受付箱に積む。実行はしない。
 // assignee=hermes と hermes_patrol=true を両方付けると、絞った取り手だけが取れる票になる。
-func (s *jobStore) SubmitDev(from, title, request, assignee string, patrol bool) (*Job, error) {
+func (s *jobStore) SubmitDev(from, title, request string, assignee *string, patrol *bool) (*Job, error) {
 	routed, err := parseRoute(assignee, patrol)
 	if err != nil {
 		return nil, err
@@ -337,7 +337,7 @@ func (s *jobStore) List(limit int) ([]*Job, error) {
 // 絞った取り手（assignee=hermes, hermes_patrol=true）は絞った dev 票だけ、
 // 通常の取り手は絞っていない票だけを取る。この仕分けは lock の中で行う。
 // 絞った票は取るたびに新しい LeaseToken を作り、期限（takenStale）ちょうどで取り直せる。
-func (s *jobStore) TakeNext(worker, kind, assignee string, patrol bool) (*Job, error) {
+func (s *jobStore) TakeNext(worker, kind string, assignee *string, patrol *bool) (*Job, error) {
 	routed, err := parseRoute(assignee, patrol)
 	if err != nil {
 		return nil, err

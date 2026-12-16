@@ -320,9 +320,15 @@ type devIn struct {
 	Title   string `json:"title,omitempty" jsonschema:"short name of the work"`
 	Request string `json:"request" jsonschema:"what to build or investigate, with the goal and how to know it is done"`
 	// Assignee と HermesPatrol は両方そろえるか、両方省く。片方だけは断る。
-	Assignee     string `json:"assignee,omitempty" jsonschema:"optional routing: \"hermes\" (requires hermes_patrol=true); omit for a normal job"`
-	HermesPatrol bool   `json:"hermes_patrol,omitempty" jsonschema:"optional routing: true only together with assignee=hermes"`
+	Assignee     *string `json:"assignee,omitempty" jsonschema:"optional routing: \"hermes\" (requires hermes_patrol=true); omit for a normal job"`
+	HermesPatrol *bool   `json:"hermes_patrol,omitempty" jsonschema:"optional routing: true only together with assignee=hermes"`
 }
+
+func (in *devIn) UnmarshalJSON(raw []byte) error {
+	type input devIn
+	return unmarshalRouteInput(raw, (*input)(in))
+}
+
 type jobIn struct {
 	ID          string `json:"id,omitempty" jsonschema:"job id; omit to list recent jobs"`
 	WaitSeconds int    `json:"wait_seconds,omitempty" jsonschema:"wait up to this many seconds for it to finish (max 50)"`
@@ -335,9 +341,29 @@ type workNextIn struct {
 	Worker string `json:"worker,omitempty" jsonschema:"name of this worker (e.g. cue-vm)"`
 	Kind   string `json:"kind,omitempty" jsonschema:"dev (default) or think; take think only if you are a strong model"`
 	// 絞った取り手は assignee=hermes と hermes_patrol=true を両方付ける（kind は dev のみ）。
-	Assignee     string `json:"assignee,omitempty" jsonschema:"optional routing: \"hermes\" (requires hermes_patrol=true) takes only hermes-routed dev jobs; omit to take only normal jobs"`
-	HermesPatrol bool   `json:"hermes_patrol,omitempty" jsonschema:"optional routing: true only together with assignee=hermes"`
+	Assignee     *string `json:"assignee,omitempty" jsonschema:"optional routing: \"hermes\" (requires hermes_patrol=true) takes only hermes-routed dev jobs; omit to take only normal jobs"`
+	HermesPatrol *bool   `json:"hermes_patrol,omitempty" jsonschema:"optional routing: true only together with assignee=hermes"`
 }
+
+func (in *workNextIn) UnmarshalJSON(raw []byte) error {
+	type input workNextIn
+	return unmarshalRouteInput(raw, (*input)(in))
+}
+
+func unmarshalRouteInput(raw []byte, dst any) error {
+	var fields struct {
+		Assignee     json.RawMessage `json:"assignee"`
+		HermesPatrol json.RawMessage `json:"hermes_patrol"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if string(fields.Assignee) == "null" || string(fields.HermesPatrol) == "null" {
+		return fmt.Errorf("routing fields cannot be null")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 type workNextOut struct {
 	Job *Job `json:"job,omitempty"`
 	// LeaseToken は絞った票を取ったときだけ返る。work_done に付けて返す。他の出力には出ない。
