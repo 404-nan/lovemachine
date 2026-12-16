@@ -444,3 +444,51 @@ func TestCheckLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestEnterKeepsFullCoreNowBudget(t *testing.T) {
+	f := newFixture(t, "")
+	pad := func(n int) string { return strings.Repeat("あ", n/3) }
+	if err := os.WriteFile(filepath.Join(f.repo, "AGENTS.md"), []byte(pad(6000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// core+now ≈ 13.9k with a marker deep in now.md (past the old 9000 cut).
+	const marker = "DEEP-NOW-MARKER"
+	core := "# core\n" + pad(6000)
+	now := "# now\n" + pad(7600) + marker + "\n"
+	if err := os.WriteFile(filepath.Join(f.repo, "core.md"), []byte(core), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.repo, "now.md"), []byte(now), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, err := memory.Context(f.repo, 14000)
+	if err != nil || !strings.Contains(ctx, marker) || len(ctx) < 13000 {
+		t.Fatalf("fixture: err=%v len=%d marker=%v", err, len(ctx), strings.Contains(ctx, marker))
+	}
+	if i := strings.Index(ctx, marker); i < 9000 {
+		t.Fatalf("marker at %d, want > 9000", i)
+	}
+
+	// default over REST
+	req, _ := http.NewRequest("GET", f.http.URL+"/api/enter", nil)
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := f.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out textOut
+	err = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if err != nil || !strings.Contains(out.Text, marker) {
+		t.Fatalf("default /api/enter lost the marker (err=%v, len=%d)", err, len(out.Text))
+	}
+
+	// explicit overall max still clips the whole card
+	small, err := EnterText(f.repo, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(small, marker) || len(small) > 5000+len("\n…（以下略）\n") {
+		t.Fatalf("explicit max not honoured: len=%d", len(small))
+	}
+}

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +34,39 @@ type Job struct {
 	Created  time.Time `json:"created"`
 	Updated  time.Time `json:"updated"`
 	Deadline time.Time `json:"deadline,omitempty"`
+
+	// Assignee と HermesPatrol は取り手を絞る。どちらも空/false の票は従来どおり誰でも取れる。
+	// 絞った票（assignee=hermes かつ hermes_patrol=true）は同じ指定で検索する。本人の認証とは別。
+	Assignee     string `json:"assignee,omitempty"`
+	HermesPatrol bool   `json:"hermes_patrol,omitempty"`
+
+	// LeaseToken は絞った票を取るたびに作る秘密。取った本人にだけ返し、
+	// どの JSON 出力（/job、一覧、完了）にも出さない。保存は jobRecord が受け持つ。
+	LeaseToken string `json:"-"`
+}
+
+// jobRecord はディスク上の形。LeaseToken だけをここで保存する。
+type jobRecord struct {
+	Job
+	Lease string `json:"lease_token,omitempty"`
+}
+
+const routeHermes = "hermes"
+
+// routed は絞った票か。generic は従来の票か。どちらでもない票（片方だけ指定）は誰も取れない。
+func (j *Job) routed() bool  { return j.Assignee == routeHermes && j.HermesPatrol }
+func (j *Job) generic() bool { return j.Assignee == "" && !j.HermesPatrol }
+
+// parseRoute は指定を検査する。両方省略か、hermes かつ patrol の2通りだけを認め、
+// 他の組み合わせは全部断る。
+func parseRoute(assignee *string, patrol *bool) (routed bool, err error) {
+	switch {
+	case assignee == nil && patrol == nil:
+		return false, nil
+	case assignee != nil && patrol != nil && *assignee == routeHermes && *patrol:
+		return true, nil
+	}
+	return false, errors.New("use both assignee=\"hermes\" and hermes_patrol=true, or omit both")
 }
 
 var jobIDPattern = regexp.MustCompile(`^j-[0-9]{8}-[A-Za-z0-9_-]{10}$`)
@@ -70,7 +104,7 @@ func (s *jobStore) path(id string) string { return filepath.Join(s.dir, id+".jso
 
 func (s *jobStore) saveLocked(j *Job) error {
 	j.Updated = s.now()
-	raw, err := json.MarshalIndent(j, "", "  ")
+	raw, err := json.MarshalIndent(jobRecord{Job: *j, Lease: j.LeaseToken}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -92,10 +126,12 @@ func (s *jobStore) loadLocked(id string) (*Job, error) {
 		}
 		return nil, err
 	}
-	var j Job
-	if err := json.Unmarshal(raw, &j); err != nil {
+	var rec jobRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
 		return nil, err
 	}
+	j := rec.Job
+	j.LeaseToken = rec.Lease
 	return &j, nil
 }
 
@@ -234,10 +270,18 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 // SubmitDev は開発の依頼を受付箱に積む。実行はしない。
-func (s *jobStore) SubmitDev(from, title, request string) (*Job, error) {
+// assignee=hermes と hermes_patrol=true を両方付けると、絞った取り手だけが取れる票になる。
+func (s *jobStore) SubmitDev(from, title, request string, assignee *string, patrol *bool) (*Job, error) {
+	routed, err := parseRoute(assignee, patrol)
+	if err != nil {
+		return nil, err
+	}
 	j, err := s.newJob("dev", from, title, request)
 	if err != nil {
 		return nil, err
+	}
+	if routed {
+		j.Assignee, j.HermesPatrol = routeHermes, true
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -290,12 +334,22 @@ func (s *jobStore) List(limit int) ([]*Job, error) {
 }
 
 // TakeNext は kind（dev か think）の一番古い票を worker に渡す。長く止まった票は取り直せる。
-func (s *jobStore) TakeNext(worker, kind string) (*Job, error) {
+// 絞った取り手（assignee=hermes, hermes_patrol=true）は絞った dev 票だけ、
+// 通常の取り手は絞っていない票だけを取る。この仕分けは lock の中で行う。
+// 絞った票は取るたびに新しい LeaseToken を作り、期限（takenStale）ちょうどで取り直せる。
+func (s *jobStore) TakeNext(worker, kind string, assignee *string, patrol *bool) (*Job, error) {
+	routed, err := parseRoute(assignee, patrol)
+	if err != nil {
+		return nil, err
+	}
 	if kind == "" {
 		kind = "dev"
 	}
 	if kind != "dev" && kind != "think" {
 		return nil, fmt.Errorf("kind must be dev or think, not %q", kind)
+	}
+	if routed && kind != "dev" {
+		return nil, fmt.Errorf("assignee=hermes with hermes_patrol=true takes only kind dev, not %q", kind)
 	}
 	stale := takenStale
 	if kind == "think" {
@@ -312,19 +366,36 @@ func (s *jobStore) TakeNext(worker, kind string) (*Job, error) {
 		if j.Kind != kind {
 			continue
 		}
-		if j.Status == "queued" || (j.Status == "taken" && now.Sub(j.Updated) > stale) {
-			j.Status, j.Worker = "taken", worker
-			if err := s.saveLocked(j); err != nil {
-				return nil, err
-			}
-			return j, nil
+		if routed != j.routed() || (!routed && !j.generic()) {
+			continue
 		}
+		var takeable bool
+		if routed {
+			takeable = j.Status == "queued" || (j.Status == "taken" && leaseExpired(j, now))
+		} else {
+			takeable = j.Status == "queued" || (j.Status == "taken" && now.Sub(j.Updated) > stale)
+		}
+		if !takeable {
+			continue
+		}
+		j.Status, j.Worker = "taken", worker
+		if routed {
+			j.LeaseToken = randomToken(32)
+		}
+		if err := s.saveLocked(j); err != nil {
+			return nil, err
+		}
+		return j, nil
 	}
 	return nil, nil
 }
 
+// leaseExpired は絞った票の貸し出しが切れたか。取った時刻（Updated）から takenStale ちょうどで切れる。
+func leaseExpired(j *Job, now time.Time) bool { return now.Sub(j.Updated) >= takenStale }
+
 // Finish は作業役が結果を返す。取った本人だけが閉じられる。
-func (s *jobStore) Finish(id, worker, result string, failed bool) (*Job, error) {
+// 絞った票は、今の貸し出しの leaseToken が合い、期限内のときだけ閉じられる。
+func (s *jobStore) Finish(id, worker, result string, failed bool, leaseToken string) (*Job, error) {
 	res, err := cleanText("result", result, maxResultBytes)
 	if err != nil {
 		return nil, err
@@ -340,6 +411,15 @@ func (s *jobStore) Finish(id, worker, result string, failed bool) (*Job, error) 
 	}
 	if j.Worker != worker {
 		return nil, fmt.Errorf("job %s was taken by another worker", id)
+	}
+	if j.routed() {
+		if j.LeaseToken == "" || subtle.ConstantTimeCompare([]byte(j.LeaseToken), []byte(leaseToken)) != 1 {
+			return nil, fmt.Errorf("job %s needs the lease_token from its current take", id)
+		}
+		if leaseExpired(j, s.now()) {
+			return nil, fmt.Errorf("job %s lease expired; take it again", id)
+		}
+		j.LeaseToken = ""
 	}
 	if failed {
 		j.Status, j.Error = "failed", res
