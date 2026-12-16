@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -499,6 +500,40 @@ func TestRouteLeaseSurvivesRestart(t *testing.T) {
 	}
 	if b, _ := json.Marshal(j); bytes.Contains(b, []byte(lease)) {
 		t.Fatal("token marshalled from a Job")
+	}
+}
+
+func TestRouteMCPInputSchemaExcludesNull(t *testing.T) {
+	f := newFixture(t, "")
+	cs := f.session(t, testToken)
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, tool := range tools.Tools {
+		if tool.Name != "love_dev" && tool.Name != "love_work_next" {
+			continue
+		}
+		found++
+		raw, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var schema struct {
+			Properties map[string]struct{ Type any } `json:"properties"`
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatal(err)
+		}
+		for field, want := range map[string]string{"assignee": "string", "hermes_patrol": "boolean"} {
+			if got := schema.Properties[field].Type; got != want {
+				t.Errorf("%s %s type = %v, want %s", tool.Name, field, got, want)
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatalf("found %d routing tools, want 2", found)
 	}
 }
 
