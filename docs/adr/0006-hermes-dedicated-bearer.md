@@ -8,7 +8,7 @@ ADR 0004 added routing (`assignee: "hermes"` with `hermes_patrol: true`) and lea
 
 ## Decision
 
-- New optional `gateway.hermes_token`. Config accepts only an `env:NAME` reference (literal values, empty and unset variables are refused at load), at least 32 characters. `New` refuses a key equal to `gateway.token` or `gateway.owner_passphrase`, so the shared credential cannot double as the dedicated one. Startup still requires a shared token or OAuth; the Hermes key is additive.
+- New optional `gateway.hermes_token`. Config accepts only an `env:NAME` reference (literal values, empty and unset variables are refused when `love gateway serve` starts), at least 32 characters. `config.Load` leaves the reference unresolved, so other consumers of the same config (`love memory-facade`) do not need the variable and do not fail without it; other `env:` references keep resolving in `Load`. `New` refuses a key equal to `gateway.token` or `gateway.owner_passphrase`, so the shared credential cannot double as the dedicated one. Startup still requires a shared token or OAuth; the Hermes key is additive.
 - The bearer verifier maps the dedicated key to the principal `hermes` (constant-time compare, as for the shared token). Shared stays `token`, OAuth stays `oauth:<client>`; neither can produce `hermes`. Authorization uses this verified principal only, never the caller's worker string or request fields.
 - Job store, inside its lock and on the loaded job:
   - `TakeNext`: a routed take (valid selector) needs the Hermes principal; the Hermes principal may only make routed takes. Malformed selectors are still 400 first.

@@ -3,7 +3,6 @@ package config
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -78,29 +77,28 @@ func hermesJSON(v string) string {
 	return `{"state_dir": "/tmp/s", "gateway": {"listen": "127.0.0.1:8420", "hermes_token": "` + v + `"}}`
 }
 
-func TestHermesTokenEnvReferenceOnly(t *testing.T) {
-	t.Setenv("LOVE_TEST_HERMES", "FAKE-hermes-worker-key-not-a-secret-000000")
-	c, err := Load(writeTemp(t, hermesJSON("env:LOVE_TEST_HERMES")))
-	if err != nil || c.Gateway.HermesToken != "FAKE-hermes-worker-key-not-a-secret-000000" {
-		t.Fatalf("env reference: %v %q", err, c.Gateway.HermesToken)
-	}
-	for _, bad := range []string{"FAKE-hermes-worker-key-not-a-secret-000000", "env:", " env:LOVE_TEST_HERMES"} {
-		if _, err := Load(writeTemp(t, hermesJSON(bad))); err == nil {
-			t.Errorf("hermes_token %q accepted", bad)
-		} else if strings.Contains(err.Error(), "not-a-secret") {
-			t.Errorf("error echoes the value: %v", err)
+// Load は gateway.hermes_token を展開も検証もしない。memory-facade など Gateway 以外が
+// 同じ設定を読んでも、Gateway だけが持つ鍵の環境変数が無くて失敗してはならない。
+func TestLoadLeavesHermesTokenForTheGateway(t *testing.T) {
+	os.Unsetenv("LOVE_TEST_HERMES_UNSET")
+	t.Setenv("LOVE_TEST_HERMES_EMPTY", "")
+	for _, ref := range []string{"env:LOVE_TEST_HERMES_UNSET", "env:LOVE_TEST_HERMES_EMPTY", "env:", "FAKE-not-an-env-reference"} {
+		c, err := Load(writeTemp(t, hermesJSON(ref)))
+		if err != nil {
+			t.Errorf("Load(%q) = %v", ref, err)
+			continue
+		}
+		if c.Gateway.HermesToken != ref {
+			t.Errorf("hermes_token %q was rewritten to %q", ref, c.Gateway.HermesToken)
 		}
 	}
-	t.Setenv("LOVE_TEST_HERMES_EMPTY", "")
-	if _, err := Load(writeTemp(t, hermesJSON("env:LOVE_TEST_HERMES_EMPTY"))); err == nil {
-		t.Error("empty env value accepted")
+	// 他の秘密の env: 参照は今までどおり Load で展開・検証される
+	os.Unsetenv("LOVE_TEST_OTHER_UNSET")
+	if _, err := Load(writeTemp(t, `{"gateway": {"token": "env:LOVE_TEST_OTHER_UNSET"}}`)); err == nil {
+		t.Error("unset gateway.token reference accepted")
 	}
-	os.Unsetenv("LOVE_TEST_HERMES_UNSET")
-	if _, err := Load(writeTemp(t, hermesJSON("env:LOVE_TEST_HERMES_UNSET"))); err == nil {
-		t.Error("unset env accepted")
-	}
-	// 省略は今までどおり
-	if c, err := Load(writeTemp(t, `{"state_dir": "/tmp/s", "gateway": {"listen": "x"}}`)); err != nil || c.Gateway.HermesToken != "" {
-		t.Errorf("omitted: %v", err)
+	// 厳格 JSON も変わらない
+	if _, err := Load(writeTemp(t, `{"gateway": {"hermes_tokenn": "x"}}`)); err == nil {
+		t.Error("unknown field accepted")
 	}
 }

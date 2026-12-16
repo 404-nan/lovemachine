@@ -25,6 +25,7 @@ type Config struct {
 		// Token は固定 bearer（env:NAME 参照のみ）。Kiro・Devin・Manus など header を送れる所向け。
 		Token string `json:"token,omitempty"`
 		// HermesToken は Hermes 宛ての印付きの仕事だけを取る・閉じる専用 bearer（env:NAME 参照のみ、任意）。
+		// Load は展開せず参照のまま保つ。解決と検証（env 参照のみ・空/未設定/平文の拒否）は gateway serve が行う。
 		// 共有 token とは別の値でなければならない。空なら印付きの仕事は誰も取れない・閉じられない。
 		HermesToken string `json:"hermes_token,omitempty"`
 		// OwnerPassphrase は OAuth 承認画面の合言葉（env:NAME 参照のみ）。空なら OAuth を出さない。
@@ -56,17 +57,15 @@ func Load(path string) (*Config, error) {
 	if err := rejectLiteralSecrets(&c); err != nil {
 		return nil, err
 	}
-	// hermes_token は専用の資格なので、平文は一切置かせない（env:NAME だけ）。
-	if h := c.Gateway.HermesToken; h != "" && (!strings.HasPrefix(h, "env:") || len(h) == len("env:")) {
-		return nil, fmt.Errorf("gateway.hermes_token must be an env:NAME reference")
-	}
-	hermesConfigured := c.Gateway.HermesToken != ""
+	// gateway.hermes_token は Gateway だけが使う専用の資格。ここでは展開も検証もせず参照のまま渡し、
+	// 起動側（gateway serve）が解決する。memory-facade など他の起動経路が、Gateway にだけ置いた
+	// 鍵の環境変数が無いことで失敗しないようにするため。
+	hermesRef := c.Gateway.HermesToken
+	c.Gateway.HermesToken = ""
 	if err := expandEnv(&c); err != nil {
 		return nil, err
 	}
-	if hermesConfigured && c.Gateway.HermesToken == "" {
-		return nil, fmt.Errorf("gateway.hermes_token references an empty environment variable")
-	}
+	c.Gateway.HermesToken = hermesRef
 	return &c, nil
 }
 
