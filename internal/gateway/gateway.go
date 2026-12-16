@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -81,12 +82,22 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("gateway.token must be at least 32 characters")
 	}
 	if opts.HermesToken != "" {
-		if len(opts.HermesToken) < 32 {
+		// bearer の解析（strings.Fields）は前後の空白を落とすので、空白付きの鍵は生のままでは決して一致しない。
+		// 先に前後の空白を落とし、その値で空・短さ・内側の空白・共有鍵や合言葉との重複を判定する。
+		// 拒否の文面には鍵を出さない。共有 token と合言葉の比較は変えない。
+		hermes := strings.TrimSpace(opts.HermesToken)
+		switch {
+		case hermes == "":
+			return nil, errors.New("gateway.hermes_token must not be empty or only whitespace")
+		case strings.IndexFunc(hermes, unicode.IsSpace) >= 0:
+			return nil, errors.New("gateway.hermes_token must not contain whitespace")
+		case len(hermes) < 32:
 			return nil, errors.New("gateway.hermes_token must be at least 32 characters")
-		}
-		if opts.HermesToken == opts.Token || opts.HermesToken == opts.OwnerPassphrase {
+		case hermes == opts.Token || hermes == strings.TrimSpace(opts.Token) ||
+			hermes == opts.OwnerPassphrase || hermes == strings.TrimSpace(opts.OwnerPassphrase):
 			return nil, errors.New("gateway.hermes_token must differ from gateway.token and gateway.owner_passphrase")
 		}
+		opts.HermesToken = hermes
 	}
 	if opts.OwnerPassphrase != "" && !strings.HasPrefix(opts.PublicURL, "https://") {
 		return nil, errors.New("gateway.public_url must be an https URL when OAuth is on")
