@@ -195,10 +195,20 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+// enterContextBytes is the core.md+now.md budget (same as the lul-memory
+// session_hook). defaultEnterBytes is the whole-card default: it leaves room
+// for the guide and a 3000-byte AGENTS.md so all of core+now fits; only the
+// handoffs at the end may be clipped. An explicit maxBytes still clips the
+// whole card (the clip marker is appended after that limit, as before).
+const (
+	enterContextBytes = 14000
+	defaultEnterBytes = 20000
+)
+
 // EnterText は「入るとき」に読ませる文。働き方（AGENTS.md）・記憶の要点・最近の引き継ぎ。
 func EnterText(repo string, maxBytes int) (string, error) {
 	if maxBytes <= 0 {
-		maxBytes = 16000
+		maxBytes = defaultEnterBytes
 	}
 	var b strings.Builder
 	b.WriteString(guide)
@@ -207,7 +217,7 @@ func EnterText(repo string, maxBytes int) (string, error) {
 		b.WriteString(clip(string(raw), 3000))
 		b.WriteString("\n")
 	}
-	ctx, err := memory.Context(repo, 9000)
+	ctx, err := memory.Context(repo, enterContextBytes)
 	if err != nil {
 		return "", err
 	}
@@ -288,7 +298,7 @@ func AppendHandoff(repo, who, summary, next string, now time.Time) (string, erro
 }
 
 type enterIn struct {
-	MaxBytes int `json:"max_bytes,omitempty" jsonschema:"maximum bytes to return (default 16000)"`
+	MaxBytes int `json:"max_bytes,omitempty" jsonschema:"maximum bytes to return (default 20000)"`
 }
 type textOut struct {
 	Text string `json:"text"`

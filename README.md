@@ -157,7 +157,7 @@ Two ways to authenticate, use either or both:
 
 Extra tools on the gateway:
 
-- `love_enter` — call first: how to work here (`AGENTS.md`), core/now memory, and the latest handoffs
+- `love_enter` — call first: how to work here (`AGENTS.md`), core/now memory, and the latest handoffs (default card up to 20000 bytes: core/now get 14000, AGENTS.md 3000; `max_bytes` clips the whole card, and when the limit is hit the `…（以下略）` marker is appended after it)
 - `love_handoff` — leave one line before the conversation ends (what was done, what is next) in `handoffs.md`
 - `love_think` — hand a hard question to a stronger back model (`gateway.think_command`, an absolute path that reads the question on stdin and prints the answer); for light personal agents that cannot raise their own reasoning effort
 - `love_dev` / `love_job` — queue development work instead of doing it yourself, and read the result
