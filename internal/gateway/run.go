@@ -92,6 +92,7 @@ func runServe(args []string, stderr io.Writer) int {
 		MemoryRepo:      g.MemoryRepo,
 		StateDir:        stateDir,
 		Token:           g.Token,
+		HermesToken:     g.HermesToken,
 		OwnerPassphrase: g.OwnerPassphrase,
 		ThinkCommand:    g.ThinkCommand,
 	})
@@ -101,7 +102,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	defer srv.Close()
 	hs := &http.Server{Addr: listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	fmt.Fprintf(stderr, "gateway: listening on %s (oauth=%v token=%v)\n", listen, g.OwnerPassphrase != "", g.Token != "")
+	fmt.Fprintf(stderr, "gateway: listening on %s (oauth=%v token=%v hermes=%v)\n", listen, g.OwnerPassphrase != "", g.Token != "", g.HermesToken != "")
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(stderr, "gateway: %v\n", err)
 		return 1

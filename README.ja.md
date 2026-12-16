@@ -16,7 +16,7 @@
 - `love memory recall`: 質問に関係する行だけを文字数の予算内で返す（日本語は kagome で語に区切って索引。ADR 0003）
 - CLIのnamed lockとread/write path claim
 - SessionStart hook用JSON (`love memory hook`)
-- `love gateway`: どの AI からも MCP 1つで入れる入口（`/mcp` と `/api`）。固定 token か、持ち主ひとりの OAuth（合言葉で承認）。入るとき `love_enter`、終わるとき `love_handoff`、深く考えるのは裏のモデルへ `love_think`、開発は積んで `love_dev`、VM を持つ AI は `love_work_next` で作業役になれる。`love_dev` と `love_work_next` は任意で `assignee: "hermes"` と `hermes_patrol: true` を両方付けると取り手を絞れ（片方だけは拒否）、絞った票は取るたびの `lease_token` を付けて `love_work_done` しないと閉じられない（6時間ちょうどで失効、詳しくは README.md）。listen は loopback だけで、外へは tailscale serve / funnel などで出す（詳しくは README.md）
+- `love gateway`: どの AI からも MCP 1つで入れる入口（`/mcp` と `/api`）。固定 token か、持ち主ひとりの OAuth（合言葉で承認）。入るとき `love_enter`、終わるとき `love_handoff`、深く考えるのは裏のモデルへ `love_think`、開発は積んで `love_dev`、VM を持つ AI は `love_work_next` で作業役になれる。`love_dev` と `love_work_next` は任意で `assignee: "hermes"` と `hermes_patrol: true` を両方付けると取り手を絞れ（片方だけは拒否）、絞った票は取るたびの `lease_token` を付けて `love_work_done` しないと閉じられない（6時間ちょうどで失効）。絞った票を取る・返すのは専用の Hermes bearer（`gateway.hermes_token`、`env:NAME` のみ・32文字以上・共有 token と別の値）の持ち主だけで、共有 token と OAuth は絞った票の提出・閲覧と通常票の取得・完了だけ。鍵が無ければ絞った票は誰も取れない・返せない。専用の鍵は `love_work_next` / `love_work_done` だけを持つ作業者専用（詳しくは README.md）。listen は loopback だけで、外へは tailscale serve / funnel などで出す（詳しくは README.md）
 
 ## これからの機能
 

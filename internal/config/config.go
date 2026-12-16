@@ -24,6 +24,9 @@ type Config struct {
 		MemoryRepo string `json:"memory_repo,omitempty"`
 		// Token は固定 bearer（env:NAME 参照のみ）。Kiro・Devin・Manus など header を送れる所向け。
 		Token string `json:"token,omitempty"`
+		// HermesToken は Hermes 宛ての印付きの仕事だけを取る・閉じる専用 bearer（env:NAME 参照のみ、任意）。
+		// 共有 token とは別の値でなければならない。空なら印付きの仕事は誰も取れない・閉じられない。
+		HermesToken string `json:"hermes_token,omitempty"`
 		// OwnerPassphrase は OAuth 承認画面の合言葉（env:NAME 参照のみ）。空なら OAuth を出さない。
 		OwnerPassphrase string `json:"owner_passphrase,omitempty"`
 		// ThinkCommand は「深く考えて」を受けるコマンドの絶対パス。質問は stdin、答えは stdout。
@@ -53,8 +56,16 @@ func Load(path string) (*Config, error) {
 	if err := rejectLiteralSecrets(&c); err != nil {
 		return nil, err
 	}
+	// hermes_token は専用の資格なので、平文は一切置かせない（env:NAME だけ）。
+	if h := c.Gateway.HermesToken; h != "" && (!strings.HasPrefix(h, "env:") || len(h) == len("env:")) {
+		return nil, fmt.Errorf("gateway.hermes_token must be an env:NAME reference")
+	}
+	hermesConfigured := c.Gateway.HermesToken != ""
 	if err := expandEnv(&c); err != nil {
 		return nil, err
+	}
+	if hermesConfigured && c.Gateway.HermesToken == "" {
+		return nil, fmt.Errorf("gateway.hermes_token references an empty environment variable")
 	}
 	return &c, nil
 }

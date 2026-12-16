@@ -23,6 +23,6 @@ The owner uses many agents: Claude (app and Claude Code), Kiro, Devin, and perso
 
 ## Consequences
 
-- Routing is a selector, not worker authentication: any client with the shared bearer can use the Hermes selector. Before rolling back to a Gateway that predates routing, drain or isolate routed jobs; the old binary would treat them as generic.
+- Routing is a selector, not worker authentication. Authorization for routed take and completion is now a dedicated bearer; see ADR 0006, which supersedes the earlier statement that any shared-bearer client can use the Hermes selector. Before rolling back to a Gateway that predates routing, or to one that predates ADR 0006, stop the Hermes consumer and drain or isolate routed jobs; those binaries would let the shared key take them, or treat them as generic.
 
 One process holds the OAuth state, the job queue, and the worklog, so the gateway runs on one machine. Job text is written by other agents and is data: workers apply the owner's own rules, not the request, for money, sign-ins, publishing, and production. Think jobs run whatever `think_command` points at; keep that command tool-less.
