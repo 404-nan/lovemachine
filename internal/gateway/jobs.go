@@ -53,6 +53,13 @@ type jobRecord struct {
 
 const routeHermes = "hermes"
 
+// errForbidden は呼び出し元の資格では許されない操作。何も変更せずに断る（REST では 403）。
+var errForbidden = errors.New("forbidden")
+
+func forbidden(format string, a ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{errForbidden}, a...)...)
+}
+
 // routed は絞った票か。generic は従来の票か。どちらでもない票（片方だけ指定）は誰も取れない。
 func (j *Job) routed() bool  { return j.Assignee == routeHermes && j.HermesPatrol }
 func (j *Job) generic() bool { return j.Assignee == "" && !j.HermesPatrol }
@@ -337,10 +344,19 @@ func (s *jobStore) List(limit int) ([]*Job, error) {
 // 絞った取り手（assignee=hermes, hermes_patrol=true）は絞った dev 票だけ、
 // 通常の取り手は絞っていない票だけを取る。この仕分けは lock の中で行う。
 // 絞った票は取るたびに新しい LeaseToken を作り、期限（takenStale）ちょうどで取り直せる。
-func (s *jobStore) TakeNext(worker, kind string, assignee *string, patrol *bool) (*Job, error) {
+//
+// hermes は検証済みの通信（専用 bearer）から来た真偽で、依頼の文面では決まらない。
+// 専用の資格だけが絞った票を取り直せ、専用の資格は絞った票しか取れない。
+func (s *jobStore) TakeNext(worker, kind string, assignee *string, patrol *bool, hermes bool) (*Job, error) {
 	routed, err := parseRoute(assignee, patrol)
 	if err != nil {
 		return nil, err
+	}
+	if routed && !hermes {
+		return nil, forbidden("routed jobs can be taken only with the dedicated hermes credential")
+	}
+	if hermes && !routed {
+		return nil, forbidden("the hermes credential can take only routed jobs")
 	}
 	if kind == "" {
 		kind = "dev"
@@ -395,7 +411,9 @@ func leaseExpired(j *Job, now time.Time) bool { return now.Sub(j.Updated) >= tak
 
 // Finish は作業役が結果を返す。取った本人だけが閉じられる。
 // 絞った票は、今の貸し出しの leaseToken が合い、期限内のときだけ閉じられる。
-func (s *jobStore) Finish(id, worker, result string, failed bool, leaseToken string) (*Job, error) {
+// 絞った票は専用の資格（hermes）だけが閉じられ、その検査は lock の中で読んだ票そのものに対して行う。
+// worker 名や生きた貸し出しを知っていても、通常の資格では閉じられない。専用の資格は通常票を閉じられない。
+func (s *jobStore) Finish(id, worker, result string, failed bool, leaseToken string, hermes bool) (*Job, error) {
 	res, err := cleanText("result", result, maxResultBytes)
 	if err != nil {
 		return nil, err
@@ -405,6 +423,12 @@ func (s *jobStore) Finish(id, worker, result string, failed bool, leaseToken str
 	j, err := s.loadLocked(id)
 	if err != nil {
 		return nil, err
+	}
+	if hermes != j.routed() || (!hermes && !j.generic()) {
+		if hermes {
+			return nil, forbidden("the hermes credential can complete only routed jobs")
+		}
+		return nil, forbidden("routed jobs can be completed only with the dedicated hermes credential")
 	}
 	if j.Status != "taken" {
 		return nil, fmt.Errorf("job %s is %s, not taken", id, j.Status)

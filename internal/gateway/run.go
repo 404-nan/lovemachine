@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/404-nan/lovemachine/internal/config"
@@ -61,6 +62,27 @@ func runCard(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// resolveHermesToken は gateway.hermes_token の env:NAME 参照を値に解決する。
+// 参照だけを許し（平文・"env:"のみ・前後の空白付きは拒否）、未設定・空の環境変数も拒否する。
+// 省略（空）は「鍵なし」で、そのまま空を返す。エラーには変数名だけを出し、値は出さない。
+func resolveHermesToken(ref string) (string, error) {
+	if ref == "" {
+		return "", nil
+	}
+	name, ok := strings.CutPrefix(ref, "env:")
+	if !ok || name == "" || name != strings.TrimSpace(name) {
+		return "", errors.New("gateway.hermes_token must be an env:NAME reference")
+	}
+	val, ok := os.LookupEnv(name)
+	if !ok {
+		return "", fmt.Errorf("gateway.hermes_token references unset environment variable %q", name)
+	}
+	if strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("gateway.hermes_token references an empty environment variable %q", name)
+	}
+	return val, nil
+}
+
 func runServe(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gateway serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -74,6 +96,12 @@ func runServe(args []string, stderr io.Writer) int {
 		return 1
 	}
 	g := cfg.Gateway
+	// hermes_token は Gateway だけの資格なので、Load ではなくここで解決する。
+	hermesToken, err := resolveHermesToken(g.HermesToken)
+	if err != nil {
+		fmt.Fprintf(stderr, "gateway: %v\n", err)
+		return 1
+	}
 	listen := g.Listen
 	if listen == "" {
 		listen = "127.0.0.1:8420"
@@ -92,6 +120,7 @@ func runServe(args []string, stderr io.Writer) int {
 		MemoryRepo:      g.MemoryRepo,
 		StateDir:        stateDir,
 		Token:           g.Token,
+		HermesToken:     hermesToken,
 		OwnerPassphrase: g.OwnerPassphrase,
 		ThinkCommand:    g.ThinkCommand,
 	})
@@ -101,7 +130,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	defer srv.Close()
 	hs := &http.Server{Addr: listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
-	fmt.Fprintf(stderr, "gateway: listening on %s (oauth=%v token=%v)\n", listen, g.OwnerPassphrase != "", g.Token != "")
+	fmt.Fprintf(stderr, "gateway: listening on %s (oauth=%v token=%v hermes=%v)\n", listen, g.OwnerPassphrase != "", g.Token != "", hermesToken != "")
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(stderr, "gateway: %v\n", err)
 		return 1

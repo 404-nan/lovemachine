@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/404-nan/lovemachine/internal/memory"
 )
+
+// testHermesToken は見てすぐ偽物とわかる専用 bearer（共有 testToken とは別の値）。
+const testHermesToken = "FAKE-hermes-worker-key-not-a-secret-000000"
 
 // fakeClock は貸し出し期限をちょうどの時刻で試すための時計。
 type fakeClock struct {
@@ -47,7 +53,7 @@ func newRouteFixture(t *testing.T) *routeFixture {
 	}
 	clk := &fakeClock{t: time.Now().Truncate(time.Second)}
 	state := filepath.Join(dir, "state")
-	srv, err := New(Options{MemoryRepo: repo, StateDir: state, Token: testToken, Now: clk.Now})
+	srv, err := New(Options{MemoryRepo: repo, StateDir: state, Token: testToken, HermesToken: testHermesToken, Now: clk.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,13 +64,18 @@ func newRouteFixture(t *testing.T) *routeFixture {
 
 func (f *routeFixture) do(t *testing.T, method, path string, body any) (int, []byte) {
 	t.Helper()
+	return f.doTok(t, testToken, method, path, body)
+}
+
+func (f *routeFixture) doTok(t *testing.T, token, method, path string, body any) (int, []byte) {
+	t.Helper()
 	var rd io.Reader
 	if body != nil {
 		raw, _ := json.Marshal(body)
 		rd = bytes.NewReader(raw)
 	}
 	req, _ := http.NewRequest(method, f.http.URL+"/api"+path, rd)
-	req.Header.Set("Authorization", "Bearer "+testToken)
+	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -74,9 +85,36 @@ func (f *routeFixture) do(t *testing.T, method, path string, body any) (int, []b
 	return resp.StatusCode, raw
 }
 
+// tokenFor は既存の呼び出しが今までどおりの意味で通るよう、絞った操作には専用 bearer を、
+// それ以外には共有 bearer を使う。
+func (f *routeFixture) tokenFor(path string, body any) string {
+	b, _ := body.(m)
+	switch path {
+	case "/work/next":
+		if _, a := b["assignee"]; a {
+			return testHermesToken
+		}
+		if _, p := b["hermes_patrol"]; p {
+			return testHermesToken
+		}
+	case "/work/done":
+		if id, _ := b["id"].(string); id != "" {
+			if j, err := f.srv.jobs.Get(id); err == nil && j.routed() {
+				return testHermesToken
+			}
+		}
+	}
+	return testToken
+}
+
 func (f *routeFixture) post(t *testing.T, path string, body any) (int, map[string]any, string) {
 	t.Helper()
-	code, raw := f.do(t, http.MethodPost, path, body)
+	return f.postTok(t, f.tokenFor(path, body), path, body)
+}
+
+func (f *routeFixture) postTok(t *testing.T, token, path string, body any) (int, map[string]any, string) {
+	t.Helper()
+	code, raw := f.doTok(t, token, http.MethodPost, path, body)
 	var m map[string]any
 	_ = json.Unmarshal(raw, &m)
 	return code, m, string(raw)
@@ -491,10 +529,10 @@ func TestRouteLeaseSurvivesRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s2.Finish(id, "token/w", "r", false, "nope"); err == nil {
+	if _, err := s2.Finish(id, "hermes/w", "r", false, "nope", true); err == nil {
 		t.Fatal("wrong token accepted after reopen")
 	}
-	j, err := s2.Finish(id, "token/w", "r", false, lease)
+	j, err := s2.Finish(id, "hermes/w", "r", false, lease, true)
 	if err != nil || j.Status != "done" {
 		t.Fatalf("finish after reopen: %v %v", j, err)
 	}
@@ -566,7 +604,8 @@ func TestRouteViaMCPTools(t *testing.T) {
 	if _, isErr := call(t, cs, "love_work_next", map[string]any{"hermes_patrol": true}); !isErr {
 		t.Fatal("hermes_patrol alone accepted")
 	}
-	out, isErr = call(t, cs, "love_work_next", map[string]any{"worker": "h", "assignee": "hermes", "hermes_patrol": true})
+	hs := f.session(t, testHermesToken)
+	out, isErr = call(t, hs, "love_work_next", map[string]any{"worker": "h", "assignee": "hermes", "hermes_patrol": true})
 	lease, _ := out["lease_token"].(string)
 	if isErr || out["job"].(map[string]any)["id"] != id || lease == "" {
 		t.Fatalf("routed take = %v", out)
@@ -577,11 +616,364 @@ func TestRouteViaMCPTools(t *testing.T) {
 			t.Fatalf("love_job leaked token: %s", b)
 		}
 	}
-	if _, isErr := call(t, cs, "love_work_done", map[string]any{"id": id, "worker": "h", "result": "ok"}); !isErr {
+	if _, isErr := call(t, hs, "love_work_done", map[string]any{"id": id, "worker": "h", "result": "ok"}); !isErr {
 		t.Fatal("MCP completion without token accepted")
 	}
-	out, isErr = call(t, cs, "love_work_done", map[string]any{"id": id, "worker": "h", "result": "ok", "lease_token": lease})
+	out, isErr = call(t, hs, "love_work_done", map[string]any{"id": id, "worker": "h", "result": "ok", "lease_token": lease})
 	if b, _ := json.Marshal(out); isErr || bytes.Contains(b, []byte(lease)) || out["job"].(map[string]any)["status"] != "done" {
 		t.Fatalf("MCP done = %s", b)
+	}
+}
+
+// ---- 専用 Hermes bearer の境界 ----
+
+func readJobFile(t *testing.T, f *routeFixture, id string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(f.srv.jobs.path(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// mustUnchanged は票の保存内容が 1 バイトも変わっていないことを確かめる（拒否は何も書かない）。
+func mustUnchanged(t *testing.T, f *routeFixture, id string, before []byte, what string) {
+	t.Helper()
+	if after := readJobFile(t, f, id); !bytes.Equal(before, after) {
+		t.Fatalf("%s mutated the job file:\nbefore=%s\nafter=%s", what, before, after)
+	}
+}
+
+func TestHermesCredentialRoutedRESTBoundary(t *testing.T) {
+	f := newRouteFixture(t)
+	rt := f.submit(t, hermes(nil))
+	gen := f.submit(t, m{})
+	routedBefore := readJobFile(t, f, rt)
+
+	// 共有 bearer は絞った票を取れない（票は queued のまま・何も書かれない）
+	for _, body := range []m{hermes(nil), hermes(m{"worker": "hermes/w"}), hermes(m{"worker": "w"})} {
+		code, out, raw := f.postTok(t, testToken, "/work/next", body)
+		if code != http.StatusForbidden || out["lease_token"] != nil || out["job"] != nil {
+			t.Fatalf("shared routed take = %d %s", code, raw)
+		}
+	}
+	mustUnchanged(t, f, rt, routedBefore, "shared routed take")
+
+	// 専用 bearer は取れる。作業者名は検証済みの主体から付く。
+	code, out, raw := f.postTok(t, testHermesToken, "/work/next", hermes(m{"worker": "w"}))
+	lease, _ := out["lease_token"].(string)
+	if code != 200 || lease == "" || out["job"].(m)["id"] != rt || out["job"].(m)["worker"] != "hermes/w" {
+		t.Fatalf("hermes take = %d %s", code, raw)
+	}
+	taken := readJobFile(t, f, rt)
+
+	// 盗まれた生きた lease と同じ作業者名を知っていても、共有 bearer は閉じられない
+	for _, worker := range []string{"w", "hermes/w", "token/w", ""} {
+		code, _, raw := f.postTok(t, testToken, "/work/done", m{"id": rt, "worker": worker, "result": "stolen", "lease_token": lease})
+		if code != http.StatusForbidden || strings.Contains(raw, lease) {
+			t.Fatalf("shared stolen-lease completion (worker %q) = %d %s", worker, code, raw)
+		}
+		mustUnchanged(t, f, rt, taken, "shared stolen-lease completion")
+	}
+	f.readback(t, rt, "taken", lease)
+
+	// 専用 bearer でも lease が無い・違うと閉じられない（従来のフェンスは残る）
+	for _, l := range []string{"", "wrong" + lease} {
+		code, _, _ := f.postTok(t, testHermesToken, "/work/done", m{"id": rt, "worker": "w", "result": "r", "lease_token": l})
+		if code != http.StatusBadRequest {
+			t.Fatalf("hermes completion with token %q = %d", l, code)
+		}
+		mustUnchanged(t, f, rt, taken, "hermes bad-lease completion")
+	}
+	code, out2, raw := f.postTok(t, testHermesToken, "/work/done", m{"id": rt, "worker": "w", "result": "ok", "lease_token": lease})
+	if code != 200 || out2["job"].(m)["status"] != "done" || strings.Contains(raw, lease) {
+		t.Fatalf("hermes completion = %d %s", code, raw)
+	}
+	f.readback(t, rt, "done", lease)
+
+	// 専用 bearer は通常票を取れず、閉じられない
+	genBefore := readJobFile(t, f, gen)
+	if code, _, raw := f.postTok(t, testHermesToken, "/work/next", m{"worker": "w"}); code != http.StatusForbidden {
+		t.Fatalf("hermes generic take = %d %s", code, raw)
+	}
+	mustUnchanged(t, f, gen, genBefore, "hermes generic take")
+	if id, _, _ := f.take(t, m{"worker": "w"}); id != gen {
+		t.Fatalf("ordinary take = %s, want %s", id, gen)
+	}
+	genTaken := readJobFile(t, f, gen)
+	code, _, raw = f.postTok(t, testHermesToken, "/work/done", m{"id": gen, "worker": "token/w", "result": "x"})
+	if code != http.StatusForbidden {
+		t.Fatalf("hermes generic completion = %d %s", code, raw)
+	}
+	mustUnchanged(t, f, gen, genTaken, "hermes generic completion")
+	if code, _ := f.done(t, gen, ""); code != 200 {
+		t.Fatalf("ordinary completion = %d", code)
+	}
+
+	// 専用 bearer は他の REST の口に一切入れない
+	for _, p := range []string{"/enter", "/job", "/job?id=" + gen} {
+		if code, raw := f.doTok(t, testHermesToken, http.MethodGet, p, nil); code != http.StatusForbidden {
+			t.Errorf("hermes GET %s = %d %s", p, code, raw)
+		}
+	}
+	for _, p := range []string{"/handoff", "/think", "/dev", "/enter", "/nope"} {
+		body := m{"request": "x", "question": "x", "summary": "x"}
+		if code, raw := f.doTok(t, testHermesToken, http.MethodPost, p, body); code != http.StatusForbidden {
+			t.Errorf("hermes POST %s = %d %s", p, code, raw)
+		}
+	}
+	_, list := f.do(t, http.MethodGet, "/job", nil)
+	if n := strings.Count(string(list), `"id"`); n != 2 {
+		t.Fatalf("hermes REST probes changed the queue: %s", list)
+	}
+}
+
+func TestHermesRoutedFailsClosedWithoutKey(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "mem")
+	if err := memory.Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	clk := &fakeClock{t: time.Now().Truncate(time.Second)}
+	srv, err := New(Options{MemoryRepo: repo, StateDir: filepath.Join(dir, "state"), Token: testToken, Now: clk.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() { ts.Close(); _ = srv.Close() })
+	f := &routeFixture{srv: srv, http: ts, clk: clk, state: filepath.Join(dir, "state")}
+
+	// 印付きの提出・通常の仕事は今までどおり
+	rt := f.submit(t, hermes(nil))
+	gen := f.submit(t, m{})
+	before := readJobFile(t, f, rt)
+	if code, _, raw := f.postTok(t, testToken, "/work/next", hermes(nil)); code != http.StatusForbidden {
+		t.Fatalf("routed take without a configured key = %d %s", code, raw)
+	}
+	// 設定に無い鍵（見た目だけ専用）は認証すら通らない
+	if code, _, _ := f.postTok(t, testHermesToken, "/work/next", hermes(nil)); code != http.StatusUnauthorized {
+		t.Fatalf("unconfigured hermes key = %d, want 401", code)
+	}
+	mustUnchanged(t, f, rt, before, "routed take without a key")
+
+	// すでに取られた絞った票（旧版の共有 bearer 由来の貸し出し）も、鍵なしでは誰も閉じられない
+	j, err := srv.jobs.TakeNext("token/w", "dev", ptr(routeHermes), ptr(true), true)
+	if err != nil || j == nil || j.ID != rt {
+		t.Fatalf("seed lease: %v %v", j, err)
+	}
+	taken := readJobFile(t, f, rt)
+	code, _, raw := f.postTok(t, testToken, "/work/done", m{"id": rt, "worker": "w", "result": "x", "lease_token": j.LeaseToken})
+	if code != http.StatusForbidden || strings.Contains(raw, j.LeaseToken) {
+		t.Fatalf("routed completion without a configured key = %d %s", code, raw)
+	}
+	mustUnchanged(t, f, rt, taken, "routed completion without a key")
+
+	// 通常の仕事は変わらない
+	if id, _, _ := f.take(t, m{"worker": "w"}); id != gen {
+		t.Fatalf("ordinary take = %s", id)
+	}
+	if code, _ := f.done(t, gen, ""); code != 200 {
+		t.Fatalf("ordinary completion = %d", code)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestHermesSharedOwnedRoutedLeaseNotStealable(t *testing.T) {
+	f := newRouteFixture(t)
+	id := f.submit(t, hermes(nil))
+	// 旧版が共有 bearer の名前（token/…）で貸した生きた lease を再現する
+	j, err := f.srv.jobs.TakeNext("token/w", "dev", ptr(routeHermes), ptr(true), true)
+	if err != nil || j.ID != id {
+		t.Fatalf("seed: %v %v", j, err)
+	}
+	lease := j.LeaseToken
+	seeded := readJobFile(t, f, id)
+
+	// 共有 bearer は、名前も lease も合っていても閉じられない（store 直でも HTTP でも）
+	if _, err := f.srv.jobs.Finish(id, "token/w", "stolen", false, lease, false); !errors.Is(err, errForbidden) {
+		t.Fatalf("store-level shared completion err = %v", err)
+	}
+	mustUnchanged(t, f, id, seeded, "store-level shared completion")
+	if code, _, raw := f.postTok(t, testToken, "/work/done", m{"id": id, "worker": "w", "result": "stolen", "lease_token": lease}); code != http.StatusForbidden {
+		t.Fatalf("shared completion of a shared-owned routed lease = %d %s", code, raw)
+	}
+	mustUnchanged(t, f, id, seeded, "REST shared completion")
+
+	// 専用の主体名は "hermes/…" なので、旧い持ち主の名前では閉じられず、期限までは取り直しもできない
+	if code, _, _ := f.postTok(t, testHermesToken, "/work/done", m{"id": id, "worker": "w", "result": "x", "lease_token": lease}); code != http.StatusBadRequest {
+		t.Fatalf("hermes completion of an old-identity lease = %d", code)
+	}
+	if got, _, _ := f.take(t, hermes(m{"worker": "w"})); got != "" {
+		t.Fatalf("live old-identity lease was reclaimed: %s", got)
+	}
+	mustUnchanged(t, f, id, seeded, "hermes probes of an old lease")
+
+	// 期限ちょうどで専用 bearer が取り直し、新しい lease だけが通る
+	f.clk.Advance(takenStale)
+	if code, _, _ := f.postTok(t, testToken, "/work/done", m{"id": id, "worker": "w", "result": "x", "lease_token": lease}); code != http.StatusForbidden {
+		t.Fatalf("shared completion after expiry = %d", code)
+	}
+	again, fresh, _ := f.take(t, hermes(m{"worker": "w"}))
+	if again != id || fresh == "" || fresh == lease {
+		t.Fatalf("reclaim = %s %q", again, fresh)
+	}
+	if code, _, _ := f.postTok(t, testHermesToken, "/work/done", m{"id": id, "worker": "w", "result": "old", "lease_token": lease}); code != http.StatusBadRequest {
+		t.Fatalf("old lease accepted after reclaim: %d", code)
+	}
+	if code, _, raw := f.postTok(t, testHermesToken, "/work/done", m{"id": id, "worker": "w", "result": "ok", "lease_token": fresh}); code != 200 {
+		t.Fatalf("fresh completion = %d %s", code, raw)
+	}
+}
+
+func TestHermesKeyConfigurationRefusals(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "mem")
+	_ = memory.Init(repo)
+	fake := testHermesToken
+	cases := map[string]Options{
+		"equal to shared token":    {Token: fake, HermesToken: fake},
+		"equal to the passphrase":  {Token: testToken, OwnerPassphrase: fake, PublicURL: "https://x.example", HermesToken: fake},
+		"shorter than 32":          {Token: testToken, HermesToken: "FAKE-short-key"},
+		"alone (no shared/oauth)":  {HermesToken: fake},
+		"alone with no passphrase": {HermesToken: fake, PublicURL: "https://x.example"},
+	}
+	for name, o := range cases {
+		o.MemoryRepo, o.StateDir = repo, filepath.Join(dir, "s")
+		if srv, err := New(o); err == nil {
+			_ = srv.Close()
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// 正しい組み合わせは通る
+	srv, err := New(Options{MemoryRepo: repo, StateDir: filepath.Join(dir, "s"), Token: testToken, HermesToken: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Close()
+	// OAuth だけの起動に専用鍵を足してもよい
+	srv, err = New(Options{MemoryRepo: repo, StateDir: filepath.Join(dir, "s2"), OwnerPassphrase: testPass, PublicURL: "https://x.example", HermesToken: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.Close()
+}
+
+// oauthBearer は OAuth の持ち主として使える access token を直接発行する（クライアント名は hermes を名乗らせる）。
+func oauthBearer(t *testing.T, f *fixture) string {
+	t.Helper()
+	o := f.srv.oauth
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.data.Clients["c-fake"] = oauthClient{ID: "c-fake", Name: "hermes"}
+	access, _ := o.issueLocked("c-fake")
+	return access
+}
+
+func TestHermesCredentialMCPAndOAuthBoundary(t *testing.T) {
+	f := newFixture(t, "")
+	shared := f.session(t, testToken)
+	oauth := f.session(t, oauthBearer(t, f))
+	hs := f.session(t, testHermesToken)
+
+	// 取る・返すの 2 道具だけ。記憶・台帳・提出・通常の仕事の道具は無い。
+	tools, err := hs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, tl := range tools.Tools {
+		names = append(names, tl.Name)
+		if tl.Name == "love_work_next" {
+			raw, _ := json.Marshal(tl.InputSchema)
+			var sc struct {
+				Properties map[string]struct{ Type any } `json:"properties"`
+			}
+			_ = json.Unmarshal(raw, &sc)
+			if sc.Properties["assignee"].Type != "string" || sc.Properties["hermes_patrol"].Type != "boolean" {
+				t.Errorf("hermes love_work_next schema = %s", raw)
+			}
+		}
+	}
+	if len(names) != 2 || !((names[0] == "love_work_next" && names[1] == "love_work_done") || (names[1] == "love_work_next" && names[0] == "love_work_done")) {
+		t.Fatalf("hermes tools = %v", names)
+	}
+	for _, name := range []string{"love_enter", "love_dev", "love_job", "love_handoff", "love_think", "memory_recall", "work_post"} {
+		res, err := hs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{"request": "x"}})
+		if err == nil && !res.IsError {
+			t.Errorf("hermes session called %s", name)
+		}
+	}
+
+	// 共有・OAuth（クライアント名が hermes でも）は印付きの仕事を取れない・閉じられない
+	out, _ := call(t, shared, "love_dev", m{"request": "patrol the repo", "assignee": "hermes", "hermes_patrol": true})
+	id := out["job"].(m)["id"].(string)
+	before := readJobFile(t, &routeFixture{srv: f.srv}, id)
+	for name, cs := range map[string]*mcp.ClientSession{"shared": shared, "oauth": oauth} {
+		o, isErr := call(t, cs, "love_work_next", m{"worker": "h", "assignee": "hermes", "hermes_patrol": true})
+		if !isErr || o["lease_token"] != nil {
+			t.Fatalf("%s routed take over MCP = %v", name, o)
+		}
+	}
+	mustUnchanged(t, &routeFixture{srv: f.srv}, id, before, "MCP shared/oauth routed take")
+
+	// 専用セッションは通常票を取れない
+	call(t, shared, "love_dev", m{"request": "an ordinary job"})
+	if o, isErr := call(t, hs, "love_work_next", m{"worker": "h"}); !isErr || o["job"] != nil {
+		t.Fatalf("hermes generic take over MCP = %v", o)
+	}
+	o, isErr := call(t, hs, "love_work_next", m{"worker": "h", "assignee": "hermes", "hermes_patrol": true})
+	lease, _ := o["lease_token"].(string)
+	if isErr || lease == "" || o["job"].(m)["id"] != id {
+		t.Fatalf("hermes routed take over MCP = %v", o)
+	}
+	taken := readJobFile(t, &routeFixture{srv: f.srv}, id)
+	for name, cs := range map[string]*mcp.ClientSession{"shared": shared, "oauth": oauth} {
+		for _, w := range []string{"h", "hermes/h", ""} {
+			if _, isErr := call(t, cs, "love_work_done", m{"id": id, "worker": w, "result": "stolen", "lease_token": lease}); !isErr {
+				t.Fatalf("%s stole a routed lease over MCP (worker %q)", name, w)
+			}
+		}
+	}
+	mustUnchanged(t, &routeFixture{srv: f.srv}, id, taken, "MCP stolen-lease completion")
+	if o, isErr := call(t, hs, "love_work_done", m{"id": id, "worker": "h", "result": "ok", "lease_token": lease}); isErr || o["job"].(m)["status"] != "done" {
+		t.Fatalf("hermes completion over MCP = %v", o)
+	}
+
+	// 通常票は共有・OAuth とも従来どおり取って返せる
+	for name, cs := range map[string]*mcp.ClientSession{"shared": shared, "oauth": oauth} {
+		call(t, cs, "love_dev", m{"request": "ordinary job for " + name})
+		o, isErr := call(t, cs, "love_work_next", m{"worker": "w"})
+		if isErr || o["job"] == nil || o["lease_token"] != nil {
+			t.Fatalf("%s ordinary take over MCP = %v", name, o)
+		}
+		if o, isErr := call(t, cs, "love_work_done", m{"id": o["job"].(m)["id"], "worker": "w", "result": "ok"}); isErr {
+			t.Fatalf("%s ordinary completion over MCP = %v", name, o)
+		}
+	}
+}
+
+func TestHermesWrongKeysRejectedAtTransport(t *testing.T) {
+	f := newFixture(t, "")
+	for _, tok := range []string{"", "FAKE-wrong-hermes-key-not-a-secret-00000", testHermesToken + "x", testHermesToken[:len(testHermesToken)-1]} {
+		req, _ := http.NewRequest(http.MethodPost, f.http.URL+"/api/work/next", strings.NewReader(`{"assignee":"hermes","hermes_patrol":true}`))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := f.http.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("key %q = %d, want 401", tok, resp.StatusCode)
+		}
+	}
+	// OAuth の access token や共有 bearer を専用の鍵として扱うことはない（逆も同じ）
+	hc := &http.Client{Transport: bearer{token: testHermesToken, base: f.http.Client().Transport}}
+	resp, _ := hc.Get(f.http.URL + "/api/enter")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("hermes GET /api/enter = %d, want 403", resp.StatusCode)
 	}
 }

@@ -49,6 +49,7 @@ func newFixture(t *testing.T, think string) *fixture {
 		MemoryRepo:      repo,
 		StateDir:        filepath.Join(dir, "state"),
 		Token:           testToken,
+		HermesToken:     testHermesToken,
 		OwnerPassphrase: testPass,
 		ThinkCommand:    think,
 	})
