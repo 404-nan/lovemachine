@@ -165,6 +165,12 @@ Extra tools on the gateway:
 
 Run the gateway on a machine that is always on, and let a stronger machine help only while it is up. With no `think_command`, `love_think` queues the question; `love gateway worker --url URL --think-command PATH` (token in `LOVE_GATEWAY_TOKEN`) takes those jobs one at a time and answers them on its own machine. The worker only talks https, or http on loopback such as an ssh tunnel, so the token never crosses a network in the clear. Agents with a VM can also take think jobs with `love_work_next` and `kind: "think"`.
 
+Routing a dev job to one worker (`/api/dev` and `/api/work/next`, and the MCP tools `love_dev` and `love_work_next`) takes two optional fields that must be sent together: `assignee: "hermes"` and `hermes_patrol: true`. Sending neither is the default and behaves as before. Any other combination (only one of them, `hermes_patrol: false` with an assignee, another or differently cased assignee, or `kind: "think"` on a routed take) is rejected with 400 and queues or takes nothing. Inside the job store's lock, a routed take claims only routed jobs and a default take claims only default jobs, so the two never cross. Routing only decides who may claim a job; the gateway never runs or dispatches anything.
+
+Each take of a routed job returns a fresh `lease_token` next to the job (`{"job": {...}, "lease_token": "..."}`), and only there. It is never in `/api/job` (single or list), `love_job`, or the `work/done` response. `/api/work/done` (`love_work_done`) must send that token as `lease_token`. A routed lease lasts exactly 6 hours from the take: at that instant completion is refused and the job can be taken again, which issues a new token, so the old token no longer works even for the same worker name. Default jobs ignore `lease_token`, and their existing rule (taken again only after more than 6 hours) is unchanged.
+
+The Hermes fields select a queue; they are not worker authentication. Any client with the shared Gateway bearer can use the Hermes selector.
+
 Remote callers cannot point memory tools at another repository and get no commander or admin worklog scope. `love gateway card --memory-repo DIR` prints the same entry text for apps with no MCP at all.
 
 ```json
