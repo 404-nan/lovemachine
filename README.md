@@ -12,7 +12,7 @@
 - **Append-only worklog** — tamper-evident operational events with trust, provenance, hash-chain verification, and untrusted-data handling
 - **Secret/injection scanning** — known credential formats, high-entropy tokens, common obfuscations, PII hints, and instruction-like content are checked before storage
 - **Coordination claims** — local named locks and read/write path claims that reduce overlapping agent work
-- **MCP + CLI** — one local `love` binary for Claude Code, Codex, Gemini CLI, Devin CLI, and shell scripts
+- **MCP + CLI** — one local `love` binary for Claude Code, Codex, Gemini CLI, Devin CLI, Kiro CLI, OpenCode, Qwen Code, Cursor, Windsurf, Amazon Q, and shell scripts
 
 ## What is still ahead
 
@@ -80,8 +80,15 @@ love memory context --repo ~/agent-memory
 # 4. Check layout and scan markdown for secrets/PII
 love memory check --repo ~/agent-memory
 
+#    ...or run every health check at once: layout, secrets, the 14,000-byte
+#    core+now start budget, stale wording in facts.md, oversized top-level files
+love memory doctor --repo ~/agent-memory [--json] [--fix]
+
 # 5. Recall only the lines a question needs (index refreshes itself)
 love memory recall --repo ~/agent-memory --budget 1000 "what did we decide about memory?"
+
+#    Ranked keyword search: no index, no dictionary, Japanese-aware
+love memory search --repo ~/agent-memory "サーバー 再起動" [--limit 10] [--json] [--exact]
 
 # 6. Write MCP client configuration (inspect first with --dry-run)
 love sync-mcp --dry-run
@@ -98,7 +105,8 @@ The stdio server currently exposes:
 - `memory_append` — standardized secret-scanned memory entries
 - `memory_context` — core/now memory context
 - `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; see ADR 0003)
-- `memory_list` / `memory_read` / `memory_search` — browse topic files
+- `memory_list` / `memory_read` — browse topic files
+- `memory_search` — ranked line search (see below); `exact: true` keeps the plain substring search
 - `git_claim` / `git_release` — local path-scope coordination claims
 
 The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
@@ -131,6 +139,17 @@ Claims are local coordination, not enforcement against a malicious process. They
 - Gemini CLI: `~/.gemini/settings.json`
 - Devin CLI: `~/.config/devin/mcp_config.json`
 
+and, only when the client's config directory already exists:
+
+- Kiro CLI: `~/.kiro/settings/mcp.json`
+- OpenCode: `~/.config/opencode/opencode.json` (or `opencode.jsonc` when that is the only one; `mcp.servers.<name>`, `type: local`)
+- Qwen Code: `~/.qwen/settings.json`
+- Cursor: `~/.cursor/mcp.json`
+- Windsurf: `~/.codeium/windsurf/mcp_config.json`
+- Amazon Q Developer CLI: `~/.aws/amazonq/mcp.json`
+
+`--only kiro,opencode` limits the run to the named clients (and writes them even if their directory is missing).
+
 The generated entry is equivalent to:
 
 ```json
@@ -144,7 +163,24 @@ The generated entry is equivalent to:
 }
 ```
 
-Use `love sync-mcp --dry-run` first. Existing server entries are preserved; Codex updates only the managed LoveMachine block.
+Use `love sync-mcp --dry-run` first. Safety rules:
+
+- Other servers and other top-level keys are kept. In the `lovemachine` entry only `command`/`args` (OpenCode: `type`/`command`) are set; your `env`, `disabled`, `autoApprove` and similar keys stay.
+- An entry that is already right is not rewritten (`unchanged ...`). The first write of an existing file leaves `<file>.bak-lovemachine`.
+- Large numbers and `<>&` in your files are written back exactly.
+- A file that is not valid JSON, a commented `opencode.jsonc`, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported; the other clients are still synced and the command exits 1.
+- Codex updates only the managed LoveMachine block.
+
+## Memory search (`memory_search`)
+
+`memory_search` / `love memory search` ranks lines with BM25 over ASCII words and Japanese character bigrams, all in memory (no index file, no dictionary, no network). Before matching, text is folded so common variants meet: full-width ↔ half-width, hiragana ↔ katakana, and `ー` is ignored (`サーバー` = `サーバ`).
+
+- A line that contains every query word (after folding) is an `exact` hit. Every line the pre-0.2 substring search returned is still returned, now best first.
+- Only when no line is exact, lines sharing enough of the query (at least 40% of its terms; particle edges such as `の取` count 0.3) come back as `fuzzy`, e.g. `バックアップの取り方` finds `バックアップは毎晩取る`.
+- File weight: `facts.md` 2.0 > `core.md` 1.7 > `now.md` 1.4 > other files 1.0; anything under `archive/` is halved. Heading lines and lines under a matching heading get a small bonus; words inside the `[source: ...]` tag count a quarter.
+- Hits keep `file`, `line`, `text` and add `score`, `match`, `heading`, and `snippet` (a window around the match, only for long lines).
+
+On a 20,000-line / 1.8 MB synthetic repository one query takes under 0.1 s on an ordinary 4-core laptop (`go test ./internal/memory -run TestSearchSpeed -v`); files are read in parallel and nothing is kept between queries.
 
 ## One remote entry for every AI (`love gateway`)
 

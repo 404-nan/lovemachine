@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,10 +9,16 @@ import (
 )
 
 // SearchHit is one matching line in a memory file.
+// File, Line and Text are the original fields; the rest are set only by the
+// ranked Search and omitted when empty.
 type SearchHit struct {
-	File string `json:"file"`
-	Line int    `json:"line"`
-	Text string `json:"text"`
+	File    string  `json:"file"`
+	Line    int     `json:"line"`
+	Text    string  `json:"text"`
+	Score   float64 `json:"score,omitempty"`
+	Match   string  `json:"match,omitempty"`   // "exact" or "fuzzy"
+	Heading string  `json:"heading,omitempty"` // nearest heading above the line
+	Snippet string  `json:"snippet,omitempty"` // window around the match, for long lines
 }
 
 func skipDir(name string) bool {
@@ -61,43 +66,4 @@ func Read(repo, rel string, maxBytes int) (string, error) {
 		return "", err
 	}
 	return truncateUTF8(string(raw), maxBytes), nil
-}
-
-// Search finds lines containing every space-separated term (case-insensitive).
-func Search(repo, query string, limit int) ([]SearchHit, error) {
-	terms := strings.Fields(strings.ToLower(query))
-	if len(terms) == 0 {
-		return nil, errors.New("search query is empty")
-	}
-	if limit <= 0 {
-		limit = 30
-	}
-	files, err := ListFiles(repo)
-	if err != nil {
-		return nil, err
-	}
-	var hits []SearchHit
-	for _, rel := range files {
-		raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(rel)))
-		if err != nil {
-			continue
-		}
-		for i, line := range strings.Split(string(raw), "\n") {
-			lower := strings.ToLower(line)
-			ok := true
-			for _, t := range terms {
-				if !strings.Contains(lower, t) {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				hits = append(hits, SearchHit{File: rel, Line: i + 1, Text: truncateUTF8(line, 600)})
-				if len(hits) >= limit {
-					return hits, nil
-				}
-			}
-		}
-	}
-	return hits, nil
 }

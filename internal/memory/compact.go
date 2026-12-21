@@ -36,11 +36,11 @@ type CompactOptions struct {
 
 // CompactResult describes what Compact did.
 type CompactResult struct {
-	BytesBefore  int
-	BytesAfter   int
-	Moved        int
-	Deduped      int
-	ArchiveFiles []string
+	BytesBefore  int      `json:"bytes_before"`
+	BytesAfter   int      `json:"bytes_after"`
+	Moved        int      `json:"moved"`
+	Deduped      int      `json:"deduped"`
+	ArchiveFiles []string `json:"archive_files"`
 }
 
 type candidate struct {
