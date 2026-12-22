@@ -117,6 +117,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	srv, err := New(Options{
 		PublicURL:       g.PublicURL,
+		AllowedHosts:    g.AllowedHosts,
 		MemoryRepo:      g.MemoryRepo,
 		StateDir:        stateDir,
 		Token:           g.Token,

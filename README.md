@@ -190,6 +190,8 @@ As a rough guide, one query over a 20,000-line / 1.8 MB synthetic repository tak
 
 `love gateway serve --config love.json` serves the same tools over streamable HTTP at `/mcp`, plus a small JSON API at `/api` for apps that can build a connector from an API but cannot speak MCP. It always listens on loopback; put `tailscale serve` (private to your tailnet), `tailscale funnel`, or another tunnel in front of it. Opening it to the internet is a publishing decision, so make it deliberately.
 
+**Host check on `/mcp` (DNS rebinding protection).** A request that reaches the loopback listener with a `Host` other than `localhost` / a loopback IP is refused with 403, as the MCP Go SDK does by default. A tunnel or port forward that keeps the client's `Host` (cloudflared, socat, a plain TCP forward) needs that name allowed: the host of `gateway.public_url` is always allowed, and `gateway.allowed_hosts` adds more, each `"name"` (any port) or `"name:port"` (that port only), compared case-insensitively; schemes, paths, wildcards and whitespace are rejected at startup. With neither set, only localhost passes, as before. The bearer/OAuth check still runs first, so a request without a valid credential gets 401 whatever its `Host`. `/api` and `/healthz` are not Host-checked.
+
 Two ways to authenticate, use either or both (an optional third credential, below, is only for Hermes-routed jobs and never replaces these two):
 
 - `gateway.token` (`env:NAME`, at least 32 characters): a fixed bearer token for clients that can send a header (Kiro, Devin, Manus, Muse Code, Claude Code).
@@ -229,6 +231,7 @@ Remote callers cannot point memory tools at another repository and get no comman
   "gateway": {
     "listen": "127.0.0.1:8420",
     "public_url": "https://my-machine.example.ts.net",
+    "allowed_hosts": ["100.64.0.10:8421"],
     "memory_repo": "/home/me/agent-memory",
     "token": "env:LOVE_GATEWAY_TOKEN",
     "owner_passphrase": "env:LOVE_OWNER_PASSPHRASE",

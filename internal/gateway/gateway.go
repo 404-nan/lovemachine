@@ -43,7 +43,10 @@ type Options struct {
 	HermesToken     string
 	OwnerPassphrase string // OAuth 承認の合言葉。空なら OAuth 無効
 	ThinkCommand    string
-	Now             func() time.Time
+	// AllowedHosts は /mcp に通す Host の追加分（例: tailnet の "100.x.y.z:8421"）。public_url の Host は自動で足す。
+	// 両方とも空なら go-sdk の既定どおり localhost の Host だけ。
+	AllowedHosts []string
+	Now          func() time.Time
 }
 
 // Server は gateway 本体。
@@ -55,7 +58,9 @@ type Server struct {
 	mcp   *mcp.Server
 	// mcpWorker は専用 bearer の持ち主にだけ見せる、取る・返すの2道具だけの MCP。
 	mcpWorker *mcp.Server
-	close     func() error
+	// allowedHosts は /mcp で localhost 以外に通す Host（小文字）。nil なら go-sdk の既定の保護のまま。
+	allowedHosts []string
+	close        func() error
 }
 
 // hermesUserID は専用 bearer が検証を通ったときだけ付く主体名。共有 bearer は "token"、
@@ -102,10 +107,14 @@ func New(opts Options) (*Server, error) {
 	if opts.OwnerPassphrase != "" && !strings.HasPrefix(opts.PublicURL, "https://") {
 		return nil, errors.New("gateway.public_url must be an https URL when OAuth is on")
 	}
+	allowedHosts, err := mcpAllowedHosts(opts.PublicURL, opts.AllowedHosts)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Server{opts: opts, close: func() error { return nil }}
+	s := &Server{opts: opts, allowedHosts: allowedHosts, close: func() error { return nil }}
 	if opts.OwnerPassphrase != "" {
 		o, err := newOAuthStore(opts.StateDir, opts.OwnerPassphrase, opts.Now)
 		if err != nil {
@@ -198,12 +207,21 @@ func (s *Server) Handler() http.Handler {
 
 	// 専用 bearer の持ち主には取る・返すだけの MCP を渡す。選ぶのは検証済みの主体で、依頼の文面ではない。
 	// セッションは作った主体に結び付くので、別の主体は同じセッションを使い回せない。
-	streamable := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+	// 許す Host が設定に無ければ go-sdk の既定の localhost 保護に任せる。あれば同じ条件の guardHost に置き換え、
+	// 許した Host だけを足す（保護そのものは切らない）。bearer の検査はどちらでも先に走る。
+	var streamOpts *mcp.StreamableHTTPOptions
+	if len(s.allowedHosts) > 0 {
+		streamOpts = &mcp.StreamableHTTPOptions{DisableLocalhostProtection: true}
+	}
+	var streamable http.Handler = mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		if isHermes(auth.TokenInfoFromContext(r.Context())) {
 			return s.mcpWorker
 		}
 		return s.mcp
-	}, nil)
+	}, streamOpts)
+	if len(s.allowedHosts) > 0 {
+		streamable = guardHost(s.allowedHosts, streamable)
+	}
 	mux.Handle("/mcp", requireAuth(streamable))
 	mux.Handle("/api/", requireAuth(http.StripPrefix("/api", hermesRESTOnlyWork(s.restHandler()))))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
