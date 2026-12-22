@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Nightly memory maintenance for one memory repository. No AI, no network, no push.
-#   1) love memory check
+#   1) love memory doctor (layout, secrets, start budget, stale facts, big files)
 #   2) love memory compact --merge (DRY=1, the default, only reports)
 #   3) with DRY=0, commit any change on a dream/YYYY-MM-DD branch; the current
 #      branch is never written, and an empty dream branch is deleted
@@ -16,7 +16,7 @@ LOG="$STATE/nightly-$(date +%F).log"
 cd "$REPO"
 {
   echo "# $(date -Is) nightly (dry=$DRY)"
-  "$LOVE" memory check --repo "$REPO" || echo "check: needs attention"
+  "$LOVE" memory doctor --repo "$REPO" || echo "doctor: needs attention"
   if [ "$DRY" = 1 ]; then
     "$LOVE" memory compact --repo "$REPO" --merge --older-than "$OLDER_THAN" --dry-run
   else

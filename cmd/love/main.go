@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +23,8 @@ import (
 	"github.com/404-nan/lovemachine/internal/servecmd"
 )
 
+var version = "0.2.0"
+
 const usage = `love - LoveMachine local agent memory and coordination
 
 usage: love <command> [flags]
@@ -29,8 +32,8 @@ usage: love <command> [flags]
 commands:
   serve          local stdio MCP server (worklog + memory + git claims)
   init           create a portable shared-memory repository
-  memory         memory commands: append context hook check compact
-  sync-mcp       write MCP client config for Claude Code, Codex, Gemini, and Devin CLI
+  memory         memory commands: append context hook check doctor compact index recall search
+  sync-mcp       write MCP client config (Claude Code, Codex, Gemini, Devin, Kiro, OpenCode, Qwen, Cursor, Windsurf, Amazon Q)
   git            coordination commands: lock claim release heartbeat claims
   projector      build external-memory projection.json
   memory-facade  read-only memory projection server (localhost only)
@@ -107,7 +110,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 
 func runMemory(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "memory command required: append context hook check compact index recall")
+		fmt.Fprintln(stderr, "memory command required: append context hook check doctor compact index recall search")
 		return 2
 	}
 	sub := args[0]
@@ -122,10 +125,14 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 	merge := fs.Bool("merge", false, "compact: also merge duplicate records across core/now/top-level/topic files")
 	indexPath := fs.String("index", "", "index/recall: index database path (default: user cache dir)")
 	budget := fs.Int("budget", 2000, "recall: maximum characters of memory lines to return")
-	limit := fs.Int("limit", 10, "recall: maximum lines to return")
+	limit := fs.Int("limit", 10, "recall/search: maximum lines to return")
+	exact := fs.Bool("exact", false, "search: plain substring search in file order (pre-0.2 behavior)")
+	fuzzy := fs.Bool("fuzzy", false, "search: when no line holds every word, show close lines (marked ~)")
+	fix := fs.Bool("fix", false, "doctor: run compact when core.md+now.md is over the budget")
+	fileBytes := fs.Int("file-bytes", memory.DefaultDoctorFileBytes, "doctor: warn when a top-level markdown file is larger than this")
 	minCov := fs.Float64("min-coverage", 0, "recall: drop lines sharing less than this share of the query's words (0 = off)")
-	asJSON := fs.Bool("json", false, "index/recall: print JSON")
-	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true, "index": true, "budget": true, "limit": true, "min-coverage": true}
+	asJSON := fs.Bool("json", false, "index/recall/search/doctor/compact: print JSON")
+	valued := map[string]bool{"repo": true, "max-bytes": true, "source": true, "confidence": true, "older-than": true, "index": true, "budget": true, "limit": true, "min-coverage": true, "file-bytes": true}
 	if err := fs.Parse(normalizeFlagOrder(args[1:], valued)); err != nil {
 		return 2
 	}
@@ -182,12 +189,86 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "memory compact: %v\n", err)
 			return 1
 		}
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(res)
+			return 0
+		}
 		verb := "moved"
 		if *dryRun {
 			verb = "would move"
 		}
 		fmt.Fprintf(stdout, "memory compact: %s %d line(s), deduped %d, context %d -> %d bytes (budget %d) %s\n",
 			verb, res.Moved, res.Deduped, res.BytesBefore, res.BytesAfter, *maxBytes, strings.Join(res.ArchiveFiles, ","))
+		return 0
+	case "doctor":
+		budgetSet := false
+		fs.Visit(func(f *flag.Flag) { budgetSet = budgetSet || f.Name == "max-bytes" })
+		opt := memory.DoctorOptions{FileBytes: *fileBytes, Fix: *fix, DryRun: *dryRun}
+		if budgetSet {
+			opt.Budget = *maxBytes
+		}
+		rep := memory.Doctor(*repo, opt)
+		if *asJSON {
+			_ = json.NewEncoder(stdout).Encode(rep)
+		} else {
+			for _, f := range rep.Findings {
+				where := f.File
+				if f.Line > 0 {
+					where = fmt.Sprintf("%s:%d", f.File, f.Line)
+				}
+				if where != "" {
+					where += ": "
+				}
+				fmt.Fprintf(stdout, "%s [%s] %s%s\n", strings.ToUpper(f.Severity), f.Check, where, f.Message)
+			}
+			if rep.Fixed != nil {
+				fmt.Fprintf(stdout, "fix: compact moved %d line(s), deduped %d, context %d -> %d bytes\n", rep.Fixed.Moved, rep.Fixed.Deduped, rep.Fixed.BytesBefore, rep.Fixed.BytesAfter)
+			}
+			fmt.Fprintf(stdout, "memory doctor: %d error(s), %d warning(s); context %d/%d bytes\n", rep.Errors, rep.Warnings, rep.ContextBytes, rep.Budget)
+		}
+		if rep.Errors > 0 {
+			return 1
+		}
+		return 0
+	case "search":
+		if fs.NArg() == 0 {
+			fmt.Fprintln(stderr, "usage: love memory search <query> [--limit 10] [--fuzzy | --exact] [--json]")
+			return 2
+		}
+		query := strings.Join(fs.Args(), " ")
+		var hits []memory.SearchHit
+		var err error
+		if *exact {
+			hits, err = memory.SearchExact(context.Background(), *repo, query, *limit)
+		} else {
+			hits, err = memory.Search(context.Background(), *repo, query, memory.SearchOptions{Limit: *limit, Fuzzy: *fuzzy})
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "memory search: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			if hits == nil {
+				hits = []memory.SearchHit{}
+			}
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"hits": hits})
+			return 0
+		}
+		if len(hits) == 0 {
+			fmt.Fprintln(stdout, "(no match)")
+			return 0
+		}
+		for _, h := range hits {
+			text := h.Text
+			if h.Snippet != "" {
+				text = h.Snippet
+			}
+			mark := ""
+			if h.Match == "fuzzy" {
+				mark = "~ "
+			}
+			fmt.Fprintf(stdout, "%s:%d: %s%s\n", h.File, h.Line, mark, text)
+		}
 		return 0
 	case "index":
 		st, err := memory.RefreshIndex(*repo, *indexPath)
@@ -237,6 +318,7 @@ func runSyncMCP(args []string, stdout, stderr io.Writer) int {
 	command := fs.String("command", "love", "love binary command")
 	db := fs.String("db", "", "worklog db path passed to love serve")
 	dry := fs.Bool("dry-run", false, "print actions without writing")
+	only := fs.String("only", "", "comma-separated clients to sync (default: all installed): "+strings.Join(mcpconfig.Clients(), ","))
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -252,13 +334,17 @@ func runSyncMCP(args []string, stdout, stderr io.Writer) int {
 	if *db != "" {
 		serverArgs = append(serverArgs, "--db", *db)
 	}
-	actions, err := mcpconfig.Sync(*home, mcpconfig.ServerSpec{Name: *name, Command: *command, Args: serverArgs}, *dry)
+	var clients []string
+	if *only != "" {
+		clients = strings.Split(*only, ",")
+	}
+	actions, err := mcpconfig.Sync(*home, mcpconfig.ServerSpec{Name: *name, Command: *command, Args: serverArgs}, mcpconfig.Options{DryRun: *dry, Only: clients})
+	for _, action := range actions {
+		fmt.Fprintln(stdout, action)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "sync-mcp: %v\n", err)
 		return 1
-	}
-	for _, action := range actions {
-		fmt.Fprintln(stdout, action)
 	}
 	return 0
 }
@@ -422,7 +508,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "gateway":
 		return gateway.Run(args[1:], stdout, stderr)
 	case "version":
-		fmt.Fprintln(stdout, "love 0.1.0-dev")
+		fmt.Fprintln(stdout, "love "+version)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n\n%s", args[0], usage)

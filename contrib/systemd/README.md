@@ -1,6 +1,6 @@
 # Nightly memory maintenance (systemd user timer)
 
-Runs `love memory check`, `love memory compact --merge` and `love memory index` once a night. It uses no AI and no network, and never pushes.
+Runs `love memory doctor`, `love memory compact --merge` and `love memory index` once a night. It uses no AI and no network, and never pushes.
 
 By default (`DRY=1`) it only writes a report to `~/.local/state/lovemachine/nightly-YYYY-MM-DD.log`. With `DRY=0` it commits any change on a `dream/YYYY-MM-DD` branch and leaves your current branch alone, so you merge what you want.
 

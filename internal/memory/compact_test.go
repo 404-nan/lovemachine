@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -118,5 +120,65 @@ func TestCompactFailsWhenPinnedContentTooBig(t *testing.T) {
 	}
 	if problems := CheckBudget(repo, 100); len(problems) == 0 {
 		t.Fatal("expected budget problem")
+	}
+}
+
+func TestCompactLinearAndExactSize(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("\n\n  # now  \n\n")
+	for i := 0; i < 8000; i++ {
+		fmt.Fprintf(&b, "- 2026-%02d-%02d: record %05d with some words  \n", i%12+1, i%28+1, i)
+	}
+	b.WriteString("\n- undated tail   \n\n\n")
+	repo := writeRepo(t, "# core\n", b.String())
+	start := time.Now()
+	res, err := Compact(repo, CompactOptions{MaxBytes: 2000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("compact of 8000 lines took %v (quadratic?)", took)
+	}
+	got, err := ContextBytes(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.BytesAfter != got || got > 2000 {
+		t.Fatalf("BytesAfter=%d, real context=%d (budget 2000)", res.BytesAfter, got)
+	}
+}
+
+func TestContextSizeMatchesRebuild(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	pieces := []string{"", " ", "\t", "  - 2026-01-01: x ", "# h", "text", " \r", "- a\t"}
+	for round := 0; round < 2000; round++ {
+		lines := make([]string, rng.Intn(12)+1)
+		for i := range lines {
+			lines[i] = pieces[rng.Intn(len(pieces))]
+		}
+		naive := func(kept []bool) int {
+			var b strings.Builder
+			for i, l := range lines {
+				if kept[i] {
+					b.WriteString(l + "\n")
+				}
+			}
+			return 7 + len(strings.TrimSpace(b.String()))
+		}
+		kept := make([]bool, len(lines))
+		for i := range kept {
+			kept[i] = true
+		}
+		c := newContextSize(7, lines)
+		for _, i := range rng.Perm(len(lines)) {
+			if got, want := c.size(), naive(kept); got != want {
+				t.Fatalf("lines=%q kept=%v size=%d want %d", lines, kept, got, want)
+			}
+			kept[i] = false
+			c.drop(i)
+		}
+		if got, want := c.size(), naive(kept); got != want {
+			t.Fatalf("all dropped: size=%d want %d", got, want)
+		}
 	}
 }

@@ -4,7 +4,7 @@
 
 ![LoveMachine quickstart demo](docs/demo.gif)
 
-**Status:** v0.1.0 candidate. The current release is a small local-first memory, worklog, and coordination foundation. It is security-tested but not production-hardened, and the CLI/MCP contracts may still change before v0.1.0.
+**Status:** v0.2.0 candidate (v0.1.0 is tagged). The current release is a small local-first memory, worklog, and coordination foundation. It is security-tested but not production-hardened, and the CLI/MCP contracts may still change before v1.0.
 
 ## What exists today
 
@@ -12,7 +12,7 @@
 - **Append-only worklog** — tamper-evident operational events with trust, provenance, hash-chain verification, and untrusted-data handling
 - **Secret/injection scanning** — known credential formats, high-entropy tokens, common obfuscations, PII hints, and instruction-like content are checked before storage
 - **Coordination claims** — local named locks and read/write path claims that reduce overlapping agent work
-- **MCP + CLI** — one local `love` binary for Claude Code, Codex, Gemini CLI, Devin CLI, and shell scripts
+- **MCP + CLI** — one local `love` binary for Claude Code, Codex, Gemini CLI, Devin CLI, Kiro CLI, OpenCode, Qwen Code, Cursor, Windsurf, Amazon Q, and shell scripts
 
 ## What is still ahead
 
@@ -80,8 +80,15 @@ love memory context --repo ~/agent-memory
 # 4. Check layout and scan markdown for secrets/PII
 love memory check --repo ~/agent-memory
 
+#    ...or run every health check at once: layout, secrets, the 14,000-byte
+#    core+now start budget, stale wording in facts.md, oversized top-level files
+love memory doctor --repo ~/agent-memory [--json] [--fix]
+
 # 5. Recall only the lines a question needs (index refreshes itself)
 love memory recall --repo ~/agent-memory --budget 1000 "what did we decide about memory?"
+
+#    Ranked keyword search: no index, no dictionary, Japanese-aware
+love memory search --repo ~/agent-memory "サーバー 再起動" [--limit 10] [--json] [--fuzzy | --exact]
 
 # 6. Write MCP client configuration (inspect first with --dry-run)
 love sync-mcp --dry-run
@@ -98,7 +105,8 @@ The stdio server currently exposes:
 - `memory_append` — standardized secret-scanned memory entries
 - `memory_context` — core/now memory context
 - `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; see ADR 0003)
-- `memory_list` / `memory_read` / `memory_search` — browse topic files
+- `memory_list` / `memory_read` — browse topic files
+- `memory_search` — ranked line search (see below); `fuzzy: true` adds close lines, `exact: true` keeps the plain substring search
 - `git_claim` / `git_release` — local path-scope coordination claims
 
 The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
@@ -131,6 +139,17 @@ Claims are local coordination, not enforcement against a malicious process. They
 - Gemini CLI: `~/.gemini/settings.json`
 - Devin CLI: `~/.config/devin/mcp_config.json`
 
+and, only when the client's config directory already exists:
+
+- Kiro CLI: `~/.kiro/settings/mcp.json`
+- OpenCode: `~/.config/opencode/opencode.json` (or `opencode.jsonc` when that is the only one; `mcp.servers.<name>`, `type: local`)
+- Qwen Code: `~/.qwen/settings.json`
+- Cursor: `~/.cursor/mcp.json`
+- Windsurf: `~/.codeium/windsurf/mcp_config.json`
+- Amazon Q Developer CLI: `~/.aws/amazonq/mcp.json`
+
+`--only kiro,opencode` limits the run to the named clients (and writes them even if their directory is missing).
+
 The generated entry is equivalent to:
 
 ```json
@@ -144,7 +163,28 @@ The generated entry is equivalent to:
 }
 ```
 
-Use `love sync-mcp --dry-run` first. Existing server entries are preserved; Codex updates only the managed LoveMachine block.
+Use `love sync-mcp --dry-run` first. Safety rules:
+
+- Other servers and other top-level keys are kept. In the `lovemachine` entry only `command`/`args` (OpenCode: `type`/`command`) are set; your `env`, `disabled`, `autoApprove`, `timeout` and similar keys stay.
+- When the existing entry was a remote one, its remote-only keys (`url`, `httpUrl`, `serverUrl`, `headers`, `oauth`, `authProviderType`, `transport`, and a `type` other than `stdio`) are removed so the entry is not half remote, half local. For OpenCode, whose schema allows no extra keys, only the keys its local-server schema lists are kept (`mcp.servers`: `cwd`, `environment`, `disabled`, `codemode`, `timeout`, `protocol`, `pool`; the older layout directly under `mcp`: `cwd`, `environment`, `enabled`, `timeout`).
+- An entry that is already right is not rewritten (`unchanged ...`). The first write of an existing file leaves `<file>.bak-lovemachine`.
+- Each file is read, changed and written under a per-file lock in the state directory, and re-read just before it is replaced: if anything else changed it meanwhile, it is left alone and the command exits 1 (run it again).
+- Large numbers and `<>&` in your files are written back exactly.
+- A file that is not valid JSON, a commented `opencode.jsonc`, a file with text (such as a comment) after its JSON object, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported (`error ...` or `skip ...`); the other clients are still synced.
+- Exit status: 1 when any config could not be read or written (invalid JSON, a changed file, a lock timeout), or when no requested config ended up synced, for example `--only opencode` with a commented `opencode.jsonc`. A run that synced at least one client and only skipped others exits 0 and prints the `skip` lines.
+- Codex updates only the managed LoveMachine block. A server name with a dot is written quoted (`[mcp_servers."my.server"]`).
+
+## Memory search (`memory_search`)
+
+`memory_search` / `love memory search` ranks lines with BM25 over ASCII words and Japanese character bigrams, all in memory (no index file, no dictionary, no network). Before matching, text is folded so common variants meet: full-width ASCII ↔ half-width, half-width katakana (`ｻｰﾊﾞｰ`, with `ﾞ`/`ﾟ` joined) ↔ full-width, hiragana ↔ katakana, and `ー` is ignored (`サーバー` = `サーバ`).
+
+- By default only lines that contain every query word (after folding) come back, as `exact` hits. Every line the pre-0.2 substring search returned is still returned, now best first.
+- With `fuzzy: true` (`--fuzzy`), and only when no line is exact, lines sharing enough of the query (at least 40% of its terms; particle edges such as `の取` count 0.3) come back as `fuzzy`, e.g. `バックアップの取り方` finds `バックアップは毎晩取る`. Treat them as leads to read, not as evidence.
+- Queries are limited to 1,000 characters (with `exact: true` too). All query words are looked for in one pass over each line, and a cancelled MCP call stops the search within about 64 KiB of text, even inside one very long line.
+- File weight: `facts.md` 2.0 > `core.md` 1.7 > `now.md` 1.4 > other files 1.0; anything under `archive/` is halved. `love init` creates an empty `facts.md` for settled, dated facts, and `love memory doctor` checks it for wording that goes stale. Heading lines and lines under a matching heading get a small bonus; words inside the `[source: ...]` tag count a quarter.
+- Hits keep `file`, `line`, `text` and add `score`, `match`, `heading`, and `snippet` (a window around the match, only for long lines).
+
+As a rough guide, one query over a 20,000-line / 1.8 MB synthetic repository takes about 0.1 s on an ordinary 4-core laptop (`go test ./internal/memory -run TestSearchSpeed -v` prints it; the test fails above 0.4 s, or 4 s under `-race`). Files are read in parallel and nothing is kept between queries.
 
 ## One remote entry for every AI (`love gateway`)
 
@@ -217,12 +257,12 @@ Configure your client to run that command at session start if you want core/now 
 - Append-only triggers and hash chains are tamper evidence, not a complete defense against an attacker who can rewrite the whole database and anchors.
 - Named locks are supported on Linux, macOS, and common BSDs. Other platforms compile but report lock support as unavailable; memory append still uses an in-process guard there but cannot coordinate other processes.
 
-## Release process for v0.1.0
+## Release process
 
 1. Confirm `go vet ./...` and `go test -race -count=1 ./...` are green.
 2. Confirm the secret scan and clean-history checklist pass.
-3. Tag the clean public history: `git tag -a v0.1.0 -m "LoveMachine v0.1.0"`.
-4. Push only after owner review: `git push origin v0.1.0` and the public branch.
+3. Tag the clean public history, e.g. `git tag -a v0.2.0 -m "LoveMachine v0.2.0"`.
+4. Push only after owner review: `git push origin v0.2.0` and the public branch.
 5. The tag-triggered release workflow builds Linux, macOS, and Windows binaries and attaches them with `SHA256SUMS`.
 
 ## Contributing and license

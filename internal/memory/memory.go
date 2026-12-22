@@ -48,10 +48,19 @@ This directory is a portable memory repository for AI agents.
 1. core.md — durable operating rules and decisions
 2. now.md — current priorities and handoff state
 
+## Settled facts
+
+facts.md holds dated facts that stay true until replaced (where things run,
+who owns what). ` + "`love memory search`" + ` ranks it first, then core.md, now.md,
+other files, and archive/ last. ` + "`love memory doctor`" + ` warns about wording in
+facts.md that goes stale on its own ("currently", "for now", "現在", "暫定").
+Move replaced facts to archive/ instead of keeping them here.
+
 ## Topic map
 
 | File | Use |
 |---|---|
+| facts.md | Settled, dated facts (searched first) |
 | topics/decisions.md | Decisions and their rationale |
 | topics/preferences.md | User or team preferences |
 | topics/errors.md | Failures and prevention rules |
@@ -63,6 +72,12 @@ Append one fact as one line:
 ` + "`- YYYY-MM-DD: fact [source: where verified; confidence: high|medium|low]`" + `
 
 Use ` + "`love memory append`" + ` rather than editing by hand when possible. Never write secrets or private personal data.
+`,
+	"facts.md": `# Facts
+
+Settled facts, one per line, each with its date and source. Searched first.
+
+## Records
 `,
 	"topics/decisions.md": `# Decisions
 
@@ -368,47 +383,62 @@ func HookOutput(repo string, maxBytes int) (string, error) {
 // Check validates the memory layout and scans markdown files for secrets/PII.
 func Check(repo string) []string {
 	var problems []string
+	for _, f := range checkFindings(repo) {
+		problems = append(problems, f.Message)
+	}
+	return problems
+}
+
+// checkFindings is Check with each problem classified (layout or secret).
+// Every finding is an error.
+func checkFindings(repo string) []DoctorFinding {
+	var out []DoctorFinding
+	add := func(check, file, msg string) {
+		out = append(out, DoctorFinding{Check: check, Severity: "error", File: file, Message: msg})
+	}
 	for _, rel := range []string{"core.md", "now.md", "README.md", "topics/decisions.md", "skills/memory-write/SKILL.md"} {
 		if _, err := os.Stat(filepath.Join(repo, filepath.FromSlash(rel))); err != nil {
-			problems = append(problems, "missing "+rel)
+			add("layout", rel, "missing "+rel)
 		}
 	}
 	_ = filepath.WalkDir(repo, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
-			problems = append(problems, err.Error())
+			add("layout", "", err.Error())
 			return nil
 		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			return nil
 		}
+		rel, _ := filepath.Rel(repo, path)
+		rel = filepath.ToSlash(rel)
 		info, infoErr := entry.Info()
 		if infoErr != nil {
-			problems = append(problems, "stat "+path+": "+infoErr.Error())
+			add("layout", rel, "stat "+path+": "+infoErr.Error())
 			return nil
 		}
 		if !info.Mode().IsRegular() {
-			rel, _ := filepath.Rel(repo, path)
-			problems = append(problems, rel+" is not a regular file")
+			add("layout", rel, rel+" is not a regular file")
 			return nil
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			problems = append(problems, "read "+path+": "+err.Error())
+			add("layout", rel, "read "+path+": "+err.Error())
 			return nil
 		}
 		result := scan.Scan(string(raw))
+		seen := map[string]bool{}
 		for _, finding := range result.Findings {
 			// Stored notes are full of commit hashes and paths, so only definite
 			// credential patterns fail the check; entropy guesses and example
 			// emails are still refused at append time.
-			if finding.Type == "secret" && finding.Severity == scan.SeverityHigh && !slugOnly(string(raw), finding) {
-				rel, _ := filepath.Rel(repo, path)
-				problems = append(problems, fmt.Sprintf("%s contains %s/%s", rel, finding.Type, finding.Name))
+			if finding.Type == "secret" && finding.Severity == scan.SeverityHigh && !seen[finding.Name] && !slugOnly(string(raw), finding) {
+				seen[finding.Name] = true
+				add("secret", rel, fmt.Sprintf("%s contains %s/%s", rel, finding.Type, finding.Name))
 			}
 		}
 		return nil
 	})
-	return problems
+	return out
 }
 
 var rawOpenAIKey = regexp.MustCompile(`sk-[A-Za-z0-9_-]{20,}`)

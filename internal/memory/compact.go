@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/404-nan/lovemachine/internal/gitsafety"
 )
@@ -36,11 +37,11 @@ type CompactOptions struct {
 
 // CompactResult describes what Compact did.
 type CompactResult struct {
-	BytesBefore  int
-	BytesAfter   int
-	Moved        int
-	Deduped      int
-	ArchiveFiles []string
+	BytesBefore  int      `json:"bytes_before"`
+	BytesAfter   int      `json:"bytes_after"`
+	Moved        int      `json:"moved"`
+	Deduped      int      `json:"deduped"`
+	ArchiveFiles []string `json:"archive_files"`
 }
 
 type candidate struct {
@@ -114,21 +115,11 @@ func Compact(repo string, opts CompactOptions) (CompactResult, error) {
 	}
 	lines := strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 
-	size := func(kept []bool) int {
-		var b strings.Builder
-		for i, l := range lines {
-			if kept[i] {
-				b.WriteString(l)
-				b.WriteByte('\n')
-			}
-		}
-		return len("===== core.md =====\n" + core + "\n\n===== now.md =====\n" + strings.TrimSpace(b.String()))
-	}
-
 	kept := make([]bool, len(lines))
 	for i := range kept {
 		kept[i] = true
 	}
+	sz := newContextSize(len("===== core.md =====\n"+core+"\n\n===== now.md =====\n"), lines)
 
 	// Find movable lines and drop exact duplicates.
 	var cands []candidate
@@ -153,6 +144,7 @@ func Compact(repo string, opts CompactOptions) (CompactResult, error) {
 		}
 		if seen[l] {
 			kept[i] = false
+			sz.drop(i)
 			res.Deduped++
 			continue
 		}
@@ -162,7 +154,7 @@ func Compact(repo string, opts CompactOptions) (CompactResult, error) {
 		}
 		cands = append(cands, candidate{index: i, date: m[1] + "-" + m[2] + "-" + m[3]})
 	}
-	res.BytesBefore = size(allTrue(len(lines)))
+	res.BytesBefore = len("===== core.md =====\n" + core + "\n\n===== now.md =====\n" + strings.TrimSpace(strings.Join(lines, "\n")+"\n"))
 
 	// Oldest date first; within a date, the line lower in the file first
 	// (now.md lists newest on top).
@@ -180,14 +172,15 @@ func Compact(repo string, opts CompactOptions) (CompactResult, error) {
 	moved := map[string][]string{} // YYYY-MM -> lines
 	for _, c := range cands {
 		old := cutoff != "" && c.date < cutoff
-		if !old && size(kept) <= opts.MaxBytes {
+		if !old && sz.size() <= opts.MaxBytes {
 			continue
 		}
 		kept[c.index] = false
+		sz.drop(c.index)
 		moved[c.date[:7]] = append(moved[c.date[:7]], lines[c.index])
 		res.Moved++
 	}
-	res.BytesAfter = size(kept)
+	res.BytesAfter = sz.size()
 	if res.BytesAfter > opts.MaxBytes {
 		return res, fmt.Errorf("now.md still %d bytes over budget after moving every dated line; shorten pinned or undated sections", res.BytesAfter-opts.MaxBytes)
 	}
@@ -226,12 +219,90 @@ func Compact(repo string, opts CompactOptions) (CompactResult, error) {
 	return res, nil
 }
 
-func allTrue(n int) []bool {
-	out := make([]bool, n)
-	for i := range out {
-		out[i] = true
+// contextSize tracks len(prefix + TrimSpace(kept lines joined with "\n" +
+// "\n")) as lines are dropped, without rebuilding the text each time.
+// Lines are only ever dropped, so the first and last lines with content move
+// one way and the whole compaction stays linear.
+type contextSize struct {
+	prefix, total int // total: sum of len(line)+1 over kept lines
+	lines         []string
+	kept          []bool
+	first, last   int // first/last kept line with non-space content (-1: none)
+	before, after int // kept bytes before first / after last (whole lines)
+}
+
+func isBlank(s string) bool { return strings.TrimSpace(s) == "" }
+
+func newContextSize(prefix int, lines []string) *contextSize {
+	c := &contextSize{prefix: prefix, lines: lines, kept: make([]bool, len(lines)), first: -1, last: -1}
+	for i, l := range lines {
+		c.kept[i] = true
+		c.total += len(l) + 1
 	}
-	return out
+	for i := 0; i < len(lines); i++ {
+		if !isBlank(lines[i]) {
+			c.first = i
+			break
+		}
+		c.before += len(lines[i]) + 1
+	}
+	for i := len(lines) - 1; i >= 0 && c.first >= 0; i-- {
+		if !isBlank(lines[i]) {
+			c.last = i
+			break
+		}
+		c.after += len(lines[i]) + 1
+	}
+	return c
+}
+
+func (c *contextSize) drop(i int) {
+	if !c.kept[i] {
+		return
+	}
+	c.kept[i] = false
+	n := len(c.lines[i]) + 1
+	c.total -= n
+	switch {
+	case c.first < 0:
+		return
+	case i < c.first:
+		c.before -= n
+		return
+	case i > c.last:
+		c.after -= n
+		return
+	}
+	if i == c.first {
+		for c.first++; c.first <= c.last && (!c.kept[c.first] || isBlank(c.lines[c.first])); c.first++ {
+			if c.kept[c.first] {
+				c.before += len(c.lines[c.first]) + 1
+			}
+		}
+	}
+	if i == c.last {
+		for c.last--; c.last >= c.first && (!c.kept[c.last] || isBlank(c.lines[c.last])); c.last-- {
+			if c.kept[c.last] {
+				c.after += len(c.lines[c.last]) + 1
+			}
+		}
+	}
+	if c.first > c.last {
+		c.first, c.last = -1, -1
+	}
+}
+
+func (c *contextSize) size() int {
+	if c.first < 0 {
+		return c.prefix
+	}
+	f, l := c.lines[c.first], c.lines[c.last]
+	lead := c.before + len(f) - len(strings.TrimLeftFunc(f, unicode.IsSpace))
+	trail := c.after + 1 + len(l) - len(strings.TrimRightFunc(l, unicode.IsSpace))
+	if c.first == c.last {
+		return c.prefix + len(strings.TrimSpace(f))
+	}
+	return c.prefix + c.total - lead - trail
 }
 
 // appendArchive appends lines to an archive file, skipping lines it already
@@ -260,15 +331,18 @@ func appendArchive(repo, rel, month string, add []string) error {
 	for _, l := range strings.Split(content, "\n") {
 		have[l] = true
 	}
+	var b strings.Builder
+	b.WriteString(content)
 	if !strings.HasSuffix(content, "\n") {
-		content += "\n"
+		b.WriteByte('\n')
 	}
 	for _, l := range add {
 		if have[l] {
 			continue
 		}
 		have[l] = true
-		content += l + "\n"
+		b.WriteString(l)
+		b.WriteByte('\n')
 	}
-	return atomicWrite(target, []byte(content), 0o600)
+	return atomicWrite(target, []byte(b.String()), 0o600)
 }

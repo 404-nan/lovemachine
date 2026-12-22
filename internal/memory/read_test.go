@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,11 +39,11 @@ func TestListReadSearch(t *testing.T) {
 	if _, err := Read(repo, "skills/a/notes.txt", 0); err == nil {
 		t.Fatal("non-markdown allowed")
 	}
-	hits, err := Search(repo, "lovemachine", 10)
+	hits, err := Search(context.Background(), repo, "lovemachine", SearchOptions{Limit: 10})
 	if err != nil || len(hits) != 2 {
 		t.Fatalf("hits=%v err=%v", hits, err)
 	}
-	hits, _ = Search(repo, "lovemachine migration", 10)
+	hits, _ = Search(context.Background(), repo, "lovemachine migration", SearchOptions{Limit: 10})
 	if len(hits) != 1 || hits[0].File != "now.md" || hits[0].Line != 2 {
 		t.Fatalf("hits=%v", hits)
 	}
