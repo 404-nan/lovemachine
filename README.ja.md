@@ -4,7 +4,7 @@
 
 ![LoveMachine quickstart demo](docs/demo.gif)
 
-**状態:** v0.1.0候補。現在はローカル優先の記憶・worklog・調整の土台です。security regressionは通していますが production-hardened ではなく、CLI/MCP契約はv0.1.0前に変わることがあります。
+**状態:** v0.2.0候補（v0.1.0 はタグ済み）。現在はローカル優先の記憶・worklog・調整の土台です。security regressionは通していますが production-hardened ではなく、CLI/MCP契約はv1.0前に変わることがあります。
 
 ## いまある機能
 

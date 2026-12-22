@@ -4,7 +4,7 @@
 
 ![LoveMachine quickstart demo](docs/demo.gif)
 
-**Status:** v0.1.0 candidate. The current release is a small local-first memory, worklog, and coordination foundation. It is security-tested but not production-hardened, and the CLI/MCP contracts may still change before v0.1.0.
+**Status:** v0.2.0 candidate (v0.1.0 is tagged). The current release is a small local-first memory, worklog, and coordination foundation. It is security-tested but not production-hardened, and the CLI/MCP contracts may still change before v1.0.
 
 ## What exists today
 
@@ -253,12 +253,12 @@ Configure your client to run that command at session start if you want core/now 
 - Append-only triggers and hash chains are tamper evidence, not a complete defense against an attacker who can rewrite the whole database and anchors.
 - Named locks are supported on Linux, macOS, and common BSDs. Other platforms compile but report lock support as unavailable; memory append still uses an in-process guard there but cannot coordinate other processes.
 
-## Release process for v0.1.0
+## Release process
 
 1. Confirm `go vet ./...` and `go test -race -count=1 ./...` are green.
 2. Confirm the secret scan and clean-history checklist pass.
-3. Tag the clean public history: `git tag -a v0.1.0 -m "LoveMachine v0.1.0"`.
-4. Push only after owner review: `git push origin v0.1.0` and the public branch.
+3. Tag the clean public history, e.g. `git tag -a v0.2.0 -m "LoveMachine v0.2.0"`.
+4. Push only after owner review: `git push origin v0.2.0` and the public branch.
 5. The tag-triggered release workflow builds Linux, macOS, and Windows binaries and attaches them with `SHA256SUMS`.
 
 ## Contributing and license
