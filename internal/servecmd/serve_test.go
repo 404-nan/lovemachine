@@ -98,6 +98,13 @@ func TestMemorySearchToolCompatible(t *testing.T) {
 	if hits = searchTool(t, cs, map[string]any{"query": "サーバー 再起動", "exact": true}); len(hits) != 0 {
 		t.Fatalf("exact mode should be the plain substring search: %+v", hits)
 	}
+	// Close-but-not-matching lines only when asked for (fuzzy: true).
+	if hits = searchTool(t, cs, map[string]any{"query": "再起動の段取り"}); len(hits) != 0 {
+		t.Fatalf("default must not return fuzzy lines: %+v", hits)
+	}
+	if hits = searchTool(t, cs, map[string]any{"query": "再起動の段取り", "fuzzy": true}); len(hits) != 1 || hits[0].Match != "fuzzy" {
+		t.Fatalf("fuzzy opt-in: %+v", hits)
+	}
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "memory_search", Arguments: map[string]any{"query": "x", "repo": "/elsewhere"}})
 	if err != nil || !res.IsError {
 		t.Fatalf("repo override must stay refused on a locked server: %+v %v", res, err)

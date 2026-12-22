@@ -1,7 +1,10 @@
 package memory
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -23,9 +26,10 @@ import (
 //
 // A line matches "exact" when it contains every space-separated query word
 // after that folding. This is a superset of the old substring search, so a
-// query that found lines before finds at least those lines now. Only when no
-// line matches exactly does search fall back to "fuzzy" lines that share
-// enough of the query's terms (at least 40%).
+// query that found lines before finds at least those lines now. By default
+// only exact lines are returned. With SearchOptions.Fuzzy, and only when no
+// line matches exactly, search falls back to "fuzzy" lines that share enough
+// of the query's terms (at least 40%).
 //
 // Ranking is BM25 over lines, times a file weight (facts.md > core.md >
 // now.md > others; anything under archive/ is lowered), times a small bonus
@@ -79,8 +83,34 @@ func foldRune(r rune) rune {
 		return r + 0x60
 	case r == 'ー' || r == 'ｰ' || r == '〜' || r == '～':
 		return 0
+	case r >= 0xFF66 && r <= 0xFF9D: // half-width katakana
+		return halfKana[r-0xFF66]
+	case r >= 0xFF61 && r <= 0xFF65: // half-width 。「」、・
+		return halfPunct[r-0xFF61]
 	}
 	return unicode.ToLower(r)
+}
+
+var (
+	halfKana  = []rune("ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン")
+	halfPunct = []rune("。「」、・")
+)
+
+// voiced applies a (semi-)voiced sound mark to a folded katakana rune, so
+// half-width ｶﾞ and decomposed カ+゙ fold to ガ. ok is false when the mark
+// does not combine with r.
+func voiced(r rune, semi bool) (rune, bool) {
+	switch {
+	case semi && r >= 'ハ' && r <= 'ホ' && (r-'ハ')%3 == 0:
+		return r + 2, true
+	case semi:
+		return r, false
+	case r == 'ウ':
+		return 'ヴ', true
+	case r >= 'カ' && r <= 'ヂ' && (r-'カ')%2 == 0, r >= 'ツ' && r <= 'ド' && (r-'ツ')%2 == 0, r >= 'ハ' && r <= 'ホ' && (r-'ハ')%3 == 0:
+		return r + 1, true
+	}
+	return r, false
 }
 
 // fold returns the folded runes of s and, for each, its rune index in s.
@@ -91,6 +121,15 @@ func foldInto(out []rune, pos []int, s string) ([]rune, []int) {
 	out, pos = out[:0], pos[:0]
 	i := 0
 	for _, r := range s {
+		if mark := r == 0xFF9E || r == 0x3099 || r == 0x309B; mark || r == 0xFF9F || r == 0x309A || r == 0x309C {
+			if n := len(out); n > 0 {
+				if v, ok := voiced(out[n-1], !mark); ok {
+					out[n-1] = v
+				}
+			}
+			i++
+			continue
+		}
 		if f := foldRune(r); f != 0 {
 			out = append(out, f)
 			pos = append(pos, i)
@@ -125,24 +164,13 @@ func sourceStart(line string) int {
 	return i
 }
 
-// indexRunes is strings.Index over rune slices, returning a rune index.
-func indexRunes(hay, needle []rune) int {
-	if len(needle) == 0 {
-		return 0
+// runeBytes encodes runes as UTF-8 into buf (reset first).
+func runeBytes(buf []byte, r []rune) []byte {
+	buf = buf[:0]
+	for _, c := range r {
+		buf = utf8.AppendRune(buf, c)
 	}
-outer:
-	for i := 0; i+len(needle) <= len(hay); i++ {
-		if hay[i] != needle[0] {
-			continue
-		}
-		for j := 1; j < len(needle); j++ {
-			if hay[i+j] != needle[j] {
-				continue outer
-			}
-		}
-		return i
-	}
-	return -1
+	return buf
 }
 
 func stemASCII(w string) string {
@@ -222,21 +250,41 @@ type searchLine struct {
 	pos     []int
 }
 
+// MaxSearchQueryRunes bounds a ranked search query. Longer queries are
+// refused (ErrQueryTooLong) so one call cannot tie up the server.
+const MaxSearchQueryRunes = 1000
+
+// ErrQueryTooLong is returned for a query over MaxSearchQueryRunes.
+var ErrQueryTooLong = fmt.Errorf("search query is longer than %d characters", MaxSearchQueryRunes)
+
+// SearchOptions tune Search.
+type SearchOptions struct {
+	Limit int // maximum hits; <= 0 means 30
+	// Fuzzy returns close lines (match "fuzzy") when no line holds every
+	// query word. Off by default, so callers only get lines that contain
+	// what they asked for.
+	Fuzzy bool
+}
+
 // Search returns memory lines ranked by relevance to query (see the comment
-// at the top of this file). limit <= 0 means 30.
-func Search(repo, query string, limit int) ([]SearchHit, error) {
+// at the top of this file). It stops early when ctx is cancelled.
+func Search(ctx context.Context, repo, query string, opt SearchOptions) ([]SearchHit, error) {
 	fields := strings.Fields(query)
 	if len(fields) == 0 {
 		return nil, errors.New("search query is empty")
 	}
+	if utf8.RuneCountInString(query) > MaxSearchQueryRunes {
+		return nil, ErrQueryTooLong
+	}
+	limit := opt.Limit
 	if limit <= 0 {
 		limit = 30
 	}
-	var foldedFields [][]rune
+	var foldedFields [][]byte
 	var rawFields []string // words that fold to nothing (e.g. "ー"): plain substring
 	for _, f := range fields {
 		if r, _ := fold(f); len(r) > 0 {
-			foldedFields = append(foldedFields, r)
+			foldedFields = append(foldedFields, []byte(string(r)))
 		} else {
 			rawFields = append(rawFields, strings.ToLower(f))
 		}
@@ -277,9 +325,12 @@ func Search(repo, query string, limit int) ([]SearchHit, error) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
 				raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(files[i])))
 				if err == nil {
-					scans[i] = scanFile(files[i], string(raw), q)
+					scans[i] = scanFile(ctx, files[i], string(raw), q)
 				}
 			}
 		}()
@@ -289,6 +340,9 @@ func Search(repo, query string, limit int) ([]SearchHit, error) {
 	}
 	close(jobs)
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var (
 		matched []*searchLine
 		df      = map[term]int{}
@@ -357,7 +411,7 @@ func Search(repo, query string, limit int) ([]SearchHit, error) {
 		}
 	}
 	list, kind := exact, "exact"
-	if len(list) == 0 {
+	if len(list) == 0 && opt.Fuzzy {
 		list, kind = fuzzy, "fuzzy"
 	}
 	sort.SliceStable(list, func(i, j int) bool {
@@ -393,7 +447,7 @@ func Search(repo, query string, limit int) ([]SearchHit, error) {
 }
 
 type searchQuery struct {
-	fields     [][]rune
+	fields     [][]byte
 	raw        []string
 	terms      map[term]bool
 	uni, words bool
@@ -407,14 +461,18 @@ type fileScan struct {
 	docs, totalDL int
 }
 
-func scanFile(rel, text string, q *searchQuery) fileScan {
+func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 	fs := fileScan{df: map[term]int{}}
 	foldedFields, qset, uni, words := q.fields, q.terms, q.uni, q.words
 	heading := ""
 	var htf map[term]bool
 	var r []rune
 	var pos []int
+	var buf []byte
 	for i, line := range strings.Split(text, "\n") {
+		if i%512 == 511 && ctx.Err() != nil {
+			return fileScan{}
+		}
 		line = strings.TrimRight(line, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -466,16 +524,19 @@ func scanFile(rel, text string, q *searchQuery) fileScan {
 					sl.exact = false
 				}
 			}
+			if sl.exact && len(foldedFields) > 0 {
+				buf = runeBytes(buf, r)
+			}
 			for _, f := range foldedFields {
 				if !sl.exact {
 					break
 				}
-				at := indexRunes(r, f)
-				if at < 0 {
+				idx := bytes.Index(buf, f) // linear in the line length
+				if idx < 0 {
 					sl.exact = false
 					break
 				}
-				if sl.first < 0 || at < sl.first {
+				if at := utf8.RuneCount(buf[:idx]); sl.first < 0 || at < sl.first {
 					sl.first = at
 				}
 			}
@@ -524,7 +585,7 @@ func snippet(line string, at int) string {
 
 // SearchExact is the original search: lines containing every space-separated
 // term as a case-insensitive substring, in file order.
-func SearchExact(repo, query string, limit int) ([]SearchHit, error) {
+func SearchExact(ctx context.Context, repo, query string, limit int) ([]SearchHit, error) {
 	terms := strings.Fields(strings.ToLower(query))
 	if len(terms) == 0 {
 		return nil, errors.New("search query is empty")
@@ -538,6 +599,9 @@ func SearchExact(repo, query string, limit int) ([]SearchHit, error) {
 	}
 	var hits []SearchHit
 	for _, rel := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		raw, err := os.ReadFile(filepath.Join(repo, filepath.FromSlash(rel)))
 		if err != nil {
 			continue

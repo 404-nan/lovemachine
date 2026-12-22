@@ -2,10 +2,14 @@ package mcpconfig
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 func countPrefix(actions []string, prefix string) int {
@@ -289,5 +293,192 @@ func TestSyncContinuesPastBrokenFileAndRefusesConflicts(t *testing.T) {
 	}
 	if _, err := Sync(home, testSpec(), Options{Only: []string{"nope"}}); err == nil {
 		t.Fatal("unknown client accepted")
+	}
+}
+
+func openCodeSchema(t *testing.T) *jsonschema.Resolved {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "opencode-mcp.schema.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s jsonschema.Schema
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := s.Resolve(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rs
+}
+
+func validateOpenCode(t *testing.T, rs *jsonschema.Resolved, path string) {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(read(t, path)), &v); err != nil {
+		t.Fatal(err)
+	}
+	if err := rs.Validate(v); err != nil {
+		t.Fatalf("%s fails the OpenCode schema: %v\n%s", path, err, read(t, path))
+	}
+}
+
+func TestSyncOpenCodeRemoteToLocalPassesSchema(t *testing.T) {
+	rs := openCodeSchema(t)
+	cases := map[string]string{
+		"servers": `{"mcp":{"servers":{"lovemachine":{"type":"remote","url":"https://example.invalid/mcp","headers":{"X":"1"},"oauth":{"client_id":"c"},"identity":"x","disabled":true,"timeout":{"startup":5000},"codemode":false}}}}`,
+		"legacy":  `{"mcp":{"lovemachine":{"type":"remote","url":"https://example.invalid/mcp","headers":{"X":"1"},"oauth":false,"enabled":false,"timeout":3000}}}`,
+	}
+	for name, before := range cases {
+		home := t.TempDir()
+		path := filepath.Join(home, ".config", "opencode", "opencode.json")
+		write(t, path, before)
+		validateOpenCode(t, rs, path) // the fixture itself is valid
+		if _, err := Sync(home, testSpec(), Options{Only: []string{"opencode"}}); err != nil {
+			t.Fatal(err)
+		}
+		validateOpenCode(t, rs, path)
+		text := read(t, path)
+		for _, gone := range []string{"url", "headers", "oauth", "identity"} {
+			if strings.Contains(text, `"`+gone+`"`) {
+				t.Errorf("%s: remote key %q kept:\n%s", name, gone, text)
+			}
+		}
+		keep := map[string][]string{"servers": {`"disabled": true`, `"startup": 5000`, `"codemode": false`}, "legacy": {`"enabled": false`, `"timeout": 3000`}}[name]
+		for _, k := range keep {
+			if !strings.Contains(text, k) {
+				t.Errorf("%s: lost %s:\n%s", name, k, text)
+			}
+		}
+	}
+}
+
+func TestSyncJSONRemoteToLocalDropsRemoteKeys(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kiro", "settings", "mcp.json")
+	write(t, path, `{"mcpServers":{"lovemachine":{"type":"http","url":"https://example.invalid/mcp","serverUrl":"https://example.invalid","httpUrl":"https://example.invalid","headers":{"Authorization":"x"},"oauth":{"enabled":true},"env":{"A":"1"},"disabled":false,"autoApprove":["memory_search"],"timeout":1000}}}`)
+	if _, err := Sync(home, testSpec(), Options{Only: []string{"kiro"}}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]map[string]map[string]any
+	if err := json.Unmarshal([]byte(read(t, path)), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	e := cfg["mcpServers"]["lovemachine"]
+	for _, gone := range []string{"type", "url", "serverUrl", "httpUrl", "headers", "oauth"} {
+		if _, ok := e[gone]; ok {
+			t.Errorf("remote key %q kept: %v", gone, e)
+		}
+	}
+	for _, kept := range []string{"env", "disabled", "autoApprove", "timeout", "command", "args"} {
+		if _, ok := e[kept]; !ok {
+			t.Errorf("key %q lost: %v", kept, e)
+		}
+	}
+	// A stdio type marker is kept.
+	write(t, path, `{"mcpServers":{"lovemachine":{"type":"stdio","command":"old"}}}`)
+	if _, err := Sync(home, testSpec(), Options{Only: []string{"kiro"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(read(t, path), `"type": "stdio"`) {
+		t.Fatal("stdio type dropped")
+	}
+}
+
+func TestSyncSkipsTrailingContentAfterJSON(t *testing.T) {
+	for _, rel := range []string{".kiro/settings/mcp.json", ".config/opencode/opencode.json"} {
+		home := t.TempDir()
+		path := filepath.Join(home, filepath.FromSlash(rel))
+		body := "{\"mcpServers\":{}}\n// keep this note\n"
+		if strings.Contains(rel, "opencode") {
+			body = "{\"mcp\":{}}\n/* keep this note */\n"
+		}
+		write(t, path, body)
+		client := "kiro"
+		if strings.Contains(rel, "opencode") {
+			client = "opencode"
+		}
+		actions, err := Sync(home, testSpec(), Options{Only: []string{client}})
+		if err != nil {
+			t.Fatalf("%s: %v", rel, err)
+		}
+		if read(t, path) != body || len(actions) != 1 || !strings.HasPrefix(actions[0], "skip ") {
+			t.Fatalf("%s: trailing content rewritten or not reported: %v\n%s", rel, actions, read(t, path))
+		}
+	}
+}
+
+func TestSyncCodexQuotesDottedName(t *testing.T) {
+	home := t.TempDir()
+	spec := testSpec()
+	spec.Name = "love.machine"
+	if _, err := Sync(home, spec, Options{Only: []string{"codex"}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".codex", "config.toml")
+	if text := read(t, path); !strings.Contains(text, `[mcp_servers."love.machine"]`) {
+		t.Fatalf("dotted name not quoted:\n%s", text)
+	}
+	// A hand-written quoted table of the same name is detected.
+	home = t.TempDir()
+	path = filepath.Join(home, ".codex", "config.toml")
+	hand := "[mcp_servers.\"love.machine\"]\ncommand = \"mine\"\n"
+	write(t, path, hand)
+	if _, err := Sync(home, spec, Options{Only: []string{"codex"}}); err != nil {
+		t.Fatal(err)
+	}
+	if read(t, path) != hand {
+		t.Fatal("hand-written quoted table was touched")
+	}
+}
+
+func TestSyncRefusesFileChangedDuringWrite(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kiro", "settings", "mcp.json")
+	write(t, path, `{"mcpServers":{}}`)
+	beforeWriteHook = func(p string) {
+		if p == path {
+			write(t, path, `{"mcpServers":{"someone":{"command":"else"}}}`)
+		}
+	}
+	defer func() { beforeWriteHook = nil }()
+	_, err := Sync(home, testSpec(), Options{Only: []string{"kiro"}})
+	if err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("want changed-during-sync error, got %v", err)
+	}
+	if !strings.Contains(read(t, path), "someone") {
+		t.Fatal("concurrent edit was overwritten")
+	}
+}
+
+func TestSyncSerializesConcurrentRuns(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".kiro", "settings", "mcp.json")
+	write(t, path, `{"mcpServers":{}}`)
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			spec := testSpec()
+			spec.Name = fmt.Sprintf("srv%d", i)
+			_, err := Sync(home, spec, Options{Only: []string{"kiro"}})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := read(t, path)
+	for i := 0; i < 8; i++ {
+		if !strings.Contains(text, fmt.Sprintf(`"srv%d"`, i)) {
+			t.Fatalf("lost srv%d in concurrent sync:\n%s", i, text)
+		}
 	}
 }

@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -48,7 +50,7 @@ func TestSearchRanksVariantsAndFilePriority(t *testing.T) {
 		{"再起動 手順", "topics/ops.md:2", "exact", 2},     // heading line
 	}
 	for _, c := range cases {
-		hits, err := Search(repo, c.query, 10)
+		hits, err := Search(context.Background(), repo, c.query, SearchOptions{Limit: 10, Fuzzy: true})
 		if err != nil {
 			t.Fatalf("%q: %v", c.query, err)
 		}
@@ -56,13 +58,16 @@ func TestSearchRanksVariantsAndFilePriority(t *testing.T) {
 			t.Errorf("%q: top=%v want %s (%s)", c.query, hits, c.top, c.match)
 			continue
 		}
-		legacy, _ := SearchExact(repo, c.query, 10)
+		if def, _ := Search(context.Background(), repo, c.query, SearchOptions{Limit: 10}); c.match == "fuzzy" && len(def) != 0 {
+			t.Errorf("%q: fuzzy lines returned without Fuzzy: %v", c.query, def)
+		}
+		legacy, _ := SearchExact(context.Background(), repo, c.query, 10)
 		if len(legacy) != c.legacyHits {
 			t.Errorf("%q: legacy hits=%d want %d", c.query, len(legacy), c.legacyHits)
 		}
 	}
 
-	hits, _ := Search(repo, "再起動", 10)
+	hits, _ := Search(context.Background(), repo, "再起動", SearchOptions{Limit: 10})
 	last := hits[len(hits)-1]
 	if last.File != "archive/now/2025-01.md" {
 		t.Fatalf("archive should rank last: %v", hits)
@@ -78,11 +83,11 @@ func TestSearchKeepsEveryLegacyHit(t *testing.T) {
 	repo := searchFixture(t)
 	writeMem(t, repo, "topics/marks.md", "# marks\n- 長音 ー だけ\n- 波 〜 だけ\n")
 	for _, q := range []string{"サーバー", "restic", "love", "再起動", "PR", "議事録", "2026-01", "3:00", "core", "ー", "〜 だけ", "#", "-"} {
-		legacy, err := SearchExact(repo, q, 100)
+		legacy, err := SearchExact(context.Background(), repo, q, 100)
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := Search(repo, q, 100)
+		got, err := Search(context.Background(), repo, q, SearchOptions{Limit: 100})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,16 +108,16 @@ func TestSearchKeepsEveryLegacyHit(t *testing.T) {
 
 func TestSearchNotFoundEmptyAndSnippet(t *testing.T) {
 	repo := searchFixture(t)
-	hits, err := Search(repo, "量子コンピュータ", 10)
+	hits, err := Search(context.Background(), repo, "量子コンピュータ", SearchOptions{Limit: 10})
 	if err != nil || hits == nil || len(hits) != 0 {
 		t.Fatalf("want empty non-nil hits, got %v err=%v", hits, err)
 	}
-	if _, err := Search(repo, "   ", 10); err == nil {
+	if _, err := Search(context.Background(), repo, "   ", SearchOptions{Limit: 10}); err == nil {
 		t.Fatal("empty query accepted")
 	}
 	long := strings.Repeat("前置き", 60) + "目印のキーワード" + strings.Repeat("後書き", 60)
 	writeMem(t, repo, "topics/long.md", "# 長文\n"+long+"\n")
-	hits, _ = Search(repo, "目印", 5)
+	hits, _ = Search(context.Background(), repo, "目印", SearchOptions{Limit: 5})
 	if len(hits) != 1 || !strings.Contains(hits[0].Snippet, "目印のキーワード") || !strings.HasPrefix(hits[0].Snippet, "…") || !strings.HasSuffix(hits[0].Snippet, "…") {
 		t.Fatalf("snippet=%+v", hits)
 	}
@@ -120,11 +125,11 @@ func TestSearchNotFoundEmptyAndSnippet(t *testing.T) {
 		t.Fatal("text field must stay the (600-byte) line, as before")
 	}
 	// Short lines carry no snippet.
-	hits, _ = Search(repo, "りんご", 5)
+	hits, _ = Search(context.Background(), repo, "りんご", SearchOptions{Limit: 5})
 	if len(hits) != 1 || hits[0].Snippet != "" {
 		t.Fatalf("short line snippet=%+v", hits)
 	}
-	hits, _ = Search(repo, "再起動", 2)
+	hits, _ = Search(context.Background(), repo, "再起動", SearchOptions{Limit: 2})
 	if len(hits) != 2 {
 		t.Fatalf("limit ignored: %d", len(hits))
 	}
@@ -158,15 +163,21 @@ func TestSearchSpeed(t *testing.T) {
 	start := time.Now()
 	const runs = 3
 	for i := 0; i < runs; i++ {
-		hits, err := Search(repo, "証明書を更新する手順", 10)
+		hits, err := Search(context.Background(), repo, "証明書を更新する手順", SearchOptions{Limit: 10, Fuzzy: true})
 		if err != nil || len(hits) == 0 {
 			t.Fatalf("hits=%d err=%v", len(hits), err)
 		}
 	}
 	per := time.Since(start) / runs
 	t.Logf("search over %d bytes / 20000 lines: %v per query", size, per)
-	if per > 2*time.Second { // generous for -race on slow CI
-		t.Fatalf("search too slow: %v", per)
+	// README gives about 0.1 s as a guide; allow a busy or slow machine 4x
+	// that, and the race detector (5-10x slower) 10x more.
+	limit := 400 * time.Millisecond
+	if raceEnabled {
+		limit *= 10
+	}
+	if per > limit {
+		t.Fatalf("search too slow: %v (limit %v)", per, limit)
 	}
 }
 
@@ -174,8 +185,57 @@ func BenchmarkSearch(b *testing.B) {
 	repo, _ := syntheticRepo(b, 40, 500)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := Search(repo, "証明書を更新する手順", 10); err != nil {
+		if _, err := Search(context.Background(), repo, "証明書を更新する手順", SearchOptions{Limit: 10, Fuzzy: true}); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestSearchFoldsHalfWidthKatakana(t *testing.T) {
+	repo := t.TempDir()
+	writeMem(t, repo, "topics/pc.md", "# pc\n- 新しいパソコンのサーバー設定\n- ｷﾞﾀｰ の弦\n")
+	for q, want := range map[string]int{"ﾊﾟｿｺﾝ": 2, "ｻｰﾊﾞｰ": 2, "ギター": 3} {
+		hits, err := Search(context.Background(), repo, q, SearchOptions{Limit: 5})
+		if err != nil || len(hits) != 1 || hits[0].Line != want {
+			t.Errorf("%q: hits=%v err=%v want line %d", q, hits, err, want)
+		}
+	}
+}
+
+func TestSearchLongLineLongQueryIsLinear(t *testing.T) {
+	repo := t.TempDir()
+	long := strings.Repeat("あ", 200000)
+	writeMem(t, repo, "topics/long.md", "# long\n"+long+"\n")
+	q := strings.Repeat("あ", 999) + "い" // worst case for a naive scan
+	start := time.Now()
+	if _, err := SearchExact(context.Background(), repo, q, 5); err != nil {
+		t.Fatal(err)
+	}
+	exact := time.Since(start)
+	start = time.Now()
+	if _, err := Search(context.Background(), repo, q, SearchOptions{Limit: 5}); err != nil {
+		t.Fatal(err)
+	}
+	ranked := time.Since(start)
+	t.Logf("200,000-rune line, 1,000-rune query: exact %v, ranked %v", exact, ranked)
+	if ranked > 10*exact+300*time.Millisecond {
+		t.Fatalf("ranked search %v vs exact %v", ranked, exact)
+	}
+	start = time.Now()
+	_, err := Search(context.Background(), repo, strings.Repeat("あ", 5000)+"い", SearchOptions{Limit: 5})
+	if err == nil || time.Since(start) > 300*time.Millisecond {
+		t.Fatalf("5,001-rune query: err=%v took %v (want a quick refusal)", err, time.Since(start))
+	}
+}
+
+func TestSearchStopsWhenCancelled(t *testing.T) {
+	repo, _ := syntheticRepo(t, 4, 50)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Search(ctx, repo, "証明書", SearchOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Search err=%v", err)
+	}
+	if _, err := SearchExact(ctx, repo, "証明書", 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SearchExact err=%v", err)
 	}
 }

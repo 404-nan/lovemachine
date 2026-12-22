@@ -88,7 +88,7 @@ love memory doctor --repo ~/agent-memory [--json] [--fix]
 love memory recall --repo ~/agent-memory --budget 1000 "what did we decide about memory?"
 
 #    Ranked keyword search: no index, no dictionary, Japanese-aware
-love memory search --repo ~/agent-memory "サーバー 再起動" [--limit 10] [--json] [--exact]
+love memory search --repo ~/agent-memory "サーバー 再起動" [--limit 10] [--json] [--fuzzy | --exact]
 
 # 6. Write MCP client configuration (inspect first with --dry-run)
 love sync-mcp --dry-run
@@ -106,7 +106,7 @@ The stdio server currently exposes:
 - `memory_context` — core/now memory context
 - `memory_recall` — the memory lines most relevant to a question, within a character budget (Japanese-aware; see ADR 0003)
 - `memory_list` / `memory_read` — browse topic files
-- `memory_search` — ranked line search (see below); `exact: true` keeps the plain substring search
+- `memory_search` — ranked line search (see below); `fuzzy: true` adds close lines, `exact: true` keeps the plain substring search
 - `git_claim` / `git_release` — local path-scope coordination claims
 
 The worklog keeps raw notes append-only, scans secrets and prompt-injection patterns before storage, redacts medium-confidence secrets, rejects high-confidence secrets, wraps untrusted full reads, and verifies hash-chain provenance.
@@ -165,22 +165,25 @@ The generated entry is equivalent to:
 
 Use `love sync-mcp --dry-run` first. Safety rules:
 
-- Other servers and other top-level keys are kept. In the `lovemachine` entry only `command`/`args` (OpenCode: `type`/`command`) are set; your `env`, `disabled`, `autoApprove` and similar keys stay.
+- Other servers and other top-level keys are kept. In the `lovemachine` entry only `command`/`args` (OpenCode: `type`/`command`) are set; your `env`, `disabled`, `autoApprove`, `timeout` and similar keys stay.
+- When the existing entry was a remote one, its remote-only keys (`url`, `httpUrl`, `serverUrl`, `headers`, `oauth`, `authProviderType`, `transport`, and a `type` other than `stdio`) are removed so the entry is not half remote, half local. For OpenCode, whose schema allows no extra keys, only the keys its local-server schema lists are kept (`mcp.servers`: `cwd`, `environment`, `disabled`, `codemode`, `timeout`, `protocol`, `pool`; the older layout directly under `mcp`: `cwd`, `environment`, `enabled`, `timeout`).
 - An entry that is already right is not rewritten (`unchanged ...`). The first write of an existing file leaves `<file>.bak-lovemachine`.
+- Each file is read, changed and written under a per-file lock in the state directory, and re-read just before it is replaced: if anything else changed it meanwhile, it is left alone and the command exits 1 (run it again).
 - Large numbers and `<>&` in your files are written back exactly.
-- A file that is not valid JSON, a commented `opencode.jsonc`, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported; the other clients are still synced and the command exits 1.
-- Codex updates only the managed LoveMachine block.
+- A file that is not valid JSON, a commented `opencode.jsonc`, a file with text (such as a comment) after its JSON object, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported. Invalid JSON makes the command exit 1; the other clients are still synced either way.
+- Codex updates only the managed LoveMachine block. A server name with a dot is written quoted (`[mcp_servers."my.server"]`).
 
 ## Memory search (`memory_search`)
 
-`memory_search` / `love memory search` ranks lines with BM25 over ASCII words and Japanese character bigrams, all in memory (no index file, no dictionary, no network). Before matching, text is folded so common variants meet: full-width ↔ half-width, hiragana ↔ katakana, and `ー` is ignored (`サーバー` = `サーバ`).
+`memory_search` / `love memory search` ranks lines with BM25 over ASCII words and Japanese character bigrams, all in memory (no index file, no dictionary, no network). Before matching, text is folded so common variants meet: full-width ASCII ↔ half-width, half-width katakana (`ｻｰﾊﾞｰ`, with `ﾞ`/`ﾟ` joined) ↔ full-width, hiragana ↔ katakana, and `ー` is ignored (`サーバー` = `サーバ`).
 
-- A line that contains every query word (after folding) is an `exact` hit. Every line the pre-0.2 substring search returned is still returned, now best first.
-- Only when no line is exact, lines sharing enough of the query (at least 40% of its terms; particle edges such as `の取` count 0.3) come back as `fuzzy`, e.g. `バックアップの取り方` finds `バックアップは毎晩取る`.
-- File weight: `facts.md` 2.0 > `core.md` 1.7 > `now.md` 1.4 > other files 1.0; anything under `archive/` is halved. Heading lines and lines under a matching heading get a small bonus; words inside the `[source: ...]` tag count a quarter.
+- By default only lines that contain every query word (after folding) come back, as `exact` hits. Every line the pre-0.2 substring search returned is still returned, now best first.
+- With `fuzzy: true` (`--fuzzy`), and only when no line is exact, lines sharing enough of the query (at least 40% of its terms; particle edges such as `の取` count 0.3) come back as `fuzzy`, e.g. `バックアップの取り方` finds `バックアップは毎晩取る`. Treat them as leads to read, not as evidence.
+- Queries are limited to 1,000 characters; a cancelled MCP call stops the search.
+- File weight: `facts.md` 2.0 > `core.md` 1.7 > `now.md` 1.4 > other files 1.0; anything under `archive/` is halved. `love init` creates an empty `facts.md` for settled, dated facts, and `love memory doctor` checks it for wording that goes stale. Heading lines and lines under a matching heading get a small bonus; words inside the `[source: ...]` tag count a quarter.
 - Hits keep `file`, `line`, `text` and add `score`, `match`, `heading`, and `snippet` (a window around the match, only for long lines).
 
-On a 20,000-line / 1.8 MB synthetic repository one query takes under 0.1 s on an ordinary 4-core laptop (`go test ./internal/memory -run TestSearchSpeed -v`); files are read in parallel and nothing is kept between queries.
+As a rough guide, one query over a 20,000-line / 1.8 MB synthetic repository takes about 0.1 s on an ordinary 4-core laptop (`go test ./internal/memory -run TestSearchSpeed -v` prints it; the test fails above 0.4 s, or 4 s under `-race`). Files are read in parallel and nothing is kept between queries.
 
 ## One remote entry for every AI (`love gateway`)
 

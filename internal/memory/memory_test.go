@@ -176,3 +176,21 @@ func TestCheckIgnoresSlugButCatchesRealKey(t *testing.T) {
 		t.Fatal("real key not flagged")
 	}
 }
+
+func TestInitCreatesFactsWithPriorityNote(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "memory")
+	if err := Init(repo); err != nil {
+		t.Fatal(err)
+	}
+	facts, err := os.ReadFile(filepath.Join(repo, "facts.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme, _ := os.ReadFile(filepath.Join(repo, "README.md"))
+	if !strings.Contains(string(readme), "facts.md") || !strings.Contains(string(facts), "## Records") {
+		t.Fatalf("facts.md / README note missing:\n%s\n%s", facts, readme)
+	}
+	if rep := Doctor(repo, DoctorOptions{}); !rep.OK || rep.Warnings != 0 {
+		t.Fatalf("fresh repo is not clean: %+v", rep)
+	}
+}

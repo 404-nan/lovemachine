@@ -3,6 +3,8 @@ package mcpconfig
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
+
+	"github.com/404-nan/lovemachine/internal/gitsafety"
 )
 
 const (
@@ -65,18 +70,30 @@ func atomicWrite(path string, data []byte) error {
 	return os.Rename(tmpName, path)
 }
 
-func writeFile(path string, data []byte, dry bool) (string, error) {
+// writeFile replaces path with data. orig is what the caller read (nil when
+// the file did not exist); if the file no longer matches it, nothing is
+// written, so an edit made by the user or the client meanwhile is not lost.
+func writeFile(path string, orig, data []byte, dry bool) (string, error) {
 	if dry {
 		return "would write " + path, nil
 	}
-	if _, err := os.Stat(path); err == nil {
+	if beforeWriteHook != nil {
+		beforeWriteHook(path)
+	}
+	now, err := os.ReadFile(path)
+	switch {
+	case os.IsNotExist(err):
+		now = nil
+	case err != nil:
+		return "", err
+	}
+	if (now == nil) != (orig == nil) || !bytes.Equal(now, orig) {
+		return "", fmt.Errorf("%s changed while syncing; left unchanged, run sync-mcp again", path)
+	}
+	if orig != nil {
 		backup := path + ".bak-lovemachine"
 		if _, err := os.Stat(backup); os.IsNotExist(err) {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				return "", err
-			}
-			if err := os.WriteFile(backup, raw, 0o600); err != nil {
+			if err := os.WriteFile(backup, orig, 0o600); err != nil {
 				return "", err
 			}
 		}
@@ -87,24 +104,37 @@ func writeFile(path string, data []byte, dry bool) (string, error) {
 	return "wrote " + path, nil
 }
 
-func readJSONObject(path string) (map[string]any, bool, error) {
-	raw, err := os.ReadFile(path)
+// errTrailing marks a file with text after its JSON object (usually a
+// comment). Rewriting it would silently drop that text, so it is skipped.
+var errTrailing = errors.New("text after the JSON object")
+
+// readJSONObject parses path as one JSON object. raw is the file content, or
+// nil when the file does not exist.
+func readJSONObject(path string) (data map[string]any, raw []byte, err error) {
+	raw, err = os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return map[string]any{}, false, nil
+		return map[string]any{}, nil, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	data := map[string]any{}
+	data = map[string]any{}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return data, true, nil
+		return data, raw, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber() // keep large integers exactly as written
 	if err := dec.Decode(&data); err != nil {
-		return nil, true, fmt.Errorf("%s is not valid JSON: %w", path, err)
+		return nil, raw, fmt.Errorf("%s is not valid JSON: %w", path, err)
 	}
-	return data, true, nil
+	if len(bytes.TrimSpace(raw[dec.InputOffset():])) > 0 {
+		return nil, raw, errTrailing
+	}
+	return data, raw, nil
+}
+
+func skipTrailing(path string) string {
+	return "skip " + path + ": has text after the JSON object (a comment?), which a rewrite would drop; left unchanged"
 }
 
 func encodeJSON(v any) ([]byte, error) {
@@ -141,9 +171,9 @@ func objectAt(data map[string]any, key, path string) (map[string]any, error) {
 }
 
 // upsert sets the managed keys of servers[name] and keeps every other key the
-// user added (env, disabled, autoApprove, timeouts...). It reports whether
-// anything changed.
-func upsert(servers map[string]any, name string, managed map[string]any, drop []string, path string) (bool, error) {
+// user added (env, disabled, autoApprove, timeouts...) unless drop says so.
+// It reports whether anything changed.
+func upsert(servers map[string]any, name string, managed map[string]any, drop func(key string, v any) bool, path string) (bool, error) {
 	old, exists := servers[name]
 	entry := map[string]any{}
 	if exists {
@@ -152,14 +182,13 @@ func upsert(servers map[string]any, name string, managed map[string]any, drop []
 			return false, fmt.Errorf("%s: server %q is not an object; left unchanged", path, name)
 		}
 		for k, v := range m {
-			entry[k] = v
+			if drop == nil || !drop(k, v) {
+				entry[k] = v
+			}
 		}
 	}
 	for k, v := range managed {
 		entry[k] = v
-	}
-	for _, k := range drop {
-		delete(entry, k)
 	}
 	if exists && sameJSON(old, entry) {
 		return false, nil
@@ -168,8 +197,20 @@ func upsert(servers map[string]any, name string, managed map[string]any, drop []
 	return true, nil
 }
 
+// remoteKeys belong to HTTP/SSE entries in the mcpServers format used by
+// Claude Code, Gemini, Kiro, Cursor, Windsurf, Qwen, Devin and Amazon Q.
+// They are dropped when the entry becomes a stdio one, so it never carries
+// both a command and a url.
+var remoteKeys = map[string]bool{
+	"url": true, "httpUrl": true, "serverUrl": true, "headers": true,
+	"oauth": true, "authProviderType": true, "transport": true,
+}
+
 func mergeJSON(path string, spec ServerSpec, dry bool) (string, error) {
-	data, _, err := readJSONObject(path)
+	data, orig, err := readJSONObject(path)
+	if errors.Is(err, errTrailing) {
+		return skipTrailing(path), nil
+	}
 	if err != nil {
 		return "", err
 	}
@@ -178,11 +219,11 @@ func mergeJSON(path string, spec ServerSpec, dry bool) (string, error) {
 		return "", err
 	}
 	managed := map[string]any{"command": spec.Command}
-	var drop []string
 	if len(spec.Args) > 0 {
 		managed["args"] = spec.Args
-	} else {
-		drop = []string{"args"}
+	}
+	drop := func(k string, v any) bool {
+		return remoteKeys[k] || (k == "args" && len(spec.Args) == 0) || (k == "type" && v != "stdio")
 	}
 	changed, err := upsert(servers, spec.Name, managed, drop, path)
 	if err != nil {
@@ -195,7 +236,16 @@ func mergeJSON(path string, spec ServerSpec, dry bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return writeFile(path, raw, dry)
+	return writeFile(path, orig, raw, dry)
+}
+
+// openCodeLocalKeys are the keys OpenCode's schema allows on a local server
+// (additionalProperties is false), in the current mcp.servers layout and in
+// the older layout directly under mcp. Everything else, such as url, headers
+// and oauth left from a remote entry, is dropped.
+var openCodeLocalKeys = map[bool]map[string]bool{
+	false: {"type": true, "command": true, "cwd": true, "environment": true, "disabled": true, "codemode": true, "timeout": true, "protocol": true, "pool": true},
+	true:  {"type": true, "command": true, "cwd": true, "environment": true, "enabled": true, "timeout": true},
 }
 
 // writeOpenCode writes {"mcp":{"servers":{name:{"type":"local","command":[...]}}}}.
@@ -203,7 +253,10 @@ func mergeJSON(path string, spec ServerSpec, dry bool) (string, error) {
 // updated there instead, so the name never appears twice. A .jsonc file is
 // edited only when it holds plain JSON; comments would be lost otherwise.
 func writeOpenCode(path string, spec ServerSpec, dry bool) (string, error) {
-	data, _, err := readJSONObject(path)
+	data, orig, err := readJSONObject(path)
+	if errors.Is(err, errTrailing) {
+		return skipTrailing(path), nil
+	}
 	if err != nil {
 		if strings.HasSuffix(path, ".jsonc") {
 			return fmt.Sprintf("skip %s: has comments or trailing commas, so it is not rewritten; add the server with: opencode mcp add %s --global -- %s", path, spec.Name, strings.Join(append([]string{spec.Command}, spec.Args...), " ")), nil
@@ -215,13 +268,17 @@ func writeOpenCode(path string, spec ServerSpec, dry bool) (string, error) {
 		return "", err
 	}
 	servers := mcp
-	if _, legacy := mcp[spec.Name]; !legacy || spec.Name == "servers" || spec.Name == "timeout" {
+	_, legacy := mcp[spec.Name]
+	legacy = legacy && spec.Name != "servers" && spec.Name != "timeout"
+	if !legacy {
 		if servers, err = objectAt(mcp, "servers", path); err != nil {
 			return "", err
 		}
 	}
 	command := append([]string{spec.Command}, spec.Args...)
-	changed, err := upsert(servers, spec.Name, map[string]any{"type": "local", "command": command}, nil, path)
+	allowed := openCodeLocalKeys[legacy]
+	drop := func(k string, _ any) bool { return !allowed[k] }
+	changed, err := upsert(servers, spec.Name, map[string]any{"type": "local", "command": command}, drop, path)
 	if err != nil {
 		return "", err
 	}
@@ -235,7 +292,7 @@ func writeOpenCode(path string, spec ServerSpec, dry bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return writeFile(path, raw, dry)
+	return writeFile(path, orig, raw, dry)
 }
 
 func quoteTOML(s string) string {
@@ -243,10 +300,21 @@ func quoteTOML(s string) string {
 	return string(raw)
 }
 
+var bareTOMLKey = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// tomlKey writes a server name as a TOML key: bare when allowed, otherwise
+// quoted, so "foo.bar" stays one name instead of a nested table.
+func tomlKey(name string) string {
+	if bareTOMLKey.MatchString(name) {
+		return name
+	}
+	return quoteTOML(name)
+}
+
 func codexBlock(spec ServerSpec) string {
 	var b strings.Builder
 	b.WriteString(managedBegin + "\n")
-	b.WriteString("[mcp_servers." + spec.Name + "]\n")
+	b.WriteString("[mcp_servers." + tomlKey(spec.Name) + "]\n")
 	b.WriteString("command = " + quoteTOML(spec.Command) + "\n")
 	if len(spec.Args) > 0 {
 		quoted := make([]string, len(spec.Args))
@@ -261,8 +329,9 @@ func codexBlock(spec ServerSpec) string {
 
 func writeCodex(path string, spec ServerSpec, dry bool) (string, error) {
 	old := ""
+	var orig []byte
 	if raw, err := os.ReadFile(path); err == nil {
-		old = string(raw)
+		old, orig = string(raw), raw
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
@@ -293,14 +362,18 @@ func writeCodex(path string, spec ServerSpec, dry bool) (string, error) {
 		next += block
 	}
 	// A table the user wrote by hand would be defined twice (invalid TOML).
-	table := regexp.MustCompile(`(?m)^\s*\[\s*mcp_servers\.(` + regexp.QuoteMeta(spec.Name) + `|"` + regexp.QuoteMeta(spec.Name) + `")\s*\]`)
+	names := `"` + regexp.QuoteMeta(spec.Name) + `"|'` + regexp.QuoteMeta(spec.Name) + `'`
+	if bareTOMLKey.MatchString(spec.Name) {
+		names += `|` + regexp.QuoteMeta(spec.Name)
+	}
+	table := regexp.MustCompile(`(?m)^\s*\[\s*mcp_servers\s*\.\s*(` + names + `)\s*\]`)
 	if table.MatchString(outside) {
 		return fmt.Sprintf("skip %s: [mcp_servers.%s] is already defined outside the managed block; left unchanged", path, spec.Name), nil
 	}
 	if next == old {
 		return "unchanged " + path, nil
 	}
-	return writeFile(path, []byte(next), dry)
+	return writeFile(path, orig, []byte(next), dry)
 }
 
 // Client names accepted by Options.Only.
@@ -363,6 +436,25 @@ type Options struct {
 	// Only limits the sync to these client names (see Clients). Named
 	// clients are written even when their config directory does not exist.
 	Only []string
+	// StateDir holds the per-file lock (default: <home>/.local/state/lovemachine).
+	StateDir string
+}
+
+// lockTarget serializes read-modify-write of one config file across love
+// processes. On platforms without file locks it returns a no-op release.
+func lockTarget(stateDir, path string) (func(), error) {
+	sum := sha256.Sum256([]byte(path))
+	lock, err := gitsafety.AcquireLock(gitsafety.LockOptions{
+		StateDir: stateDir, Name: "mcpconfig-" + hex.EncodeToString(sum[:])[:32], Mode: "exclusive", Timeout: 10 * time.Second,
+		Owner: gitsafety.Owner{Task: "sync-mcp", AIKind: "lovemachine", Host: "localhost"},
+	})
+	if errors.Is(err, gitsafety.ErrLockUnsupported) {
+		return func() {}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return func() { _ = lock.Release() }, nil
 }
 
 // Sync writes the stdio server entry into every known client config. The
@@ -393,6 +485,9 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 		}
 		only[c] = true
 	}
+	if opt.StateDir == "" {
+		opt.StateDir = filepath.Join(home, ".local", "state", "lovemachine")
+	}
 	var actions []string
 	var errs []error
 	for _, t := range targets(home) {
@@ -405,7 +500,18 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 				continue
 			}
 		}
+		release := func() {}
+		if !opt.DryRun {
+			r, err := lockTarget(opt.StateDir, t.path)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", t.client, err))
+				actions = append(actions, fmt.Sprintf("error %s: %v", t.path, err))
+				continue
+			}
+			release = r
+		}
 		action, err := t.write(t.path, spec, opt.DryRun)
+		release()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", t.client, err))
 			actions = append(actions, fmt.Sprintf("error %s: %v", t.path, err))
@@ -415,3 +521,7 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 	}
 	return actions, errors.Join(errs...)
 }
+
+// beforeWriteHook, when set (tests only), runs after a config is read and
+// before it is replaced.
+var beforeWriteHook func(path string)

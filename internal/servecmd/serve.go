@@ -99,6 +99,7 @@ type memorySearchIn struct {
 	Query string `json:"query"`
 	Limit int    `json:"limit,omitempty"`
 	Exact bool   `json:"exact,omitempty" jsonschema:"true: only lines containing every word as a plain case-insensitive substring, in file order (the pre-0.2 behavior)"`
+	Fuzzy bool   `json:"fuzzy,omitempty" jsonschema:"true: when no line holds every word, return close lines instead (match=fuzzy). Off by default"`
 }
 
 type memorySearchOut struct {
@@ -233,20 +234,20 @@ func AddLocalTools(server *mcp.Server, memoryRepo, stateDir string, lockRepo boo
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "memory_search",
-		Description: "Find shared-memory lines containing every word of the query (case-insensitive; full-width/half-width, hiragana/katakana and ー variants count as the same). Ranked best first: facts.md, core.md and now.md above other files, archive/ lowest. If no line holds every word, returns close lines instead (match=fuzzy). exact=true gives the plain substring search.",
+		Description: "Find shared-memory lines containing every word of the query (case-insensitive; full-width/half-width, hiragana/katakana and ー variants count as the same). Ranked best first: facts.md, core.md and now.md above other files, archive/ lowest. Only lines that contain every word are returned; fuzzy=true also returns close lines (match=fuzzy) when none does, and those are leads, not evidence. exact=true gives the plain substring search in file order.",
 		Annotations: &mcp.ToolAnnotations{IdempotentHint: true, ReadOnlyHint: true},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in memorySearchIn) (*mcp.CallToolResult, memorySearchOut, error) {
-		_ = ctx
 		_ = req
 		repo, err := pick(in.Repo)
 		if err != nil {
 			return nil, memorySearchOut{}, err
 		}
-		search := memory.Search
+		var hits []memory.SearchHit
 		if in.Exact {
-			search = memory.SearchExact
+			hits, err = memory.SearchExact(ctx, repo, in.Query, in.Limit)
+		} else {
+			hits, err = memory.Search(ctx, repo, in.Query, memory.SearchOptions{Limit: in.Limit, Fuzzy: in.Fuzzy})
 		}
-		hits, err := search(repo, in.Query, in.Limit)
 		if err != nil {
 			return nil, memorySearchOut{}, err
 		}

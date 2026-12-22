@@ -48,10 +48,19 @@ This directory is a portable memory repository for AI agents.
 1. core.md — durable operating rules and decisions
 2. now.md — current priorities and handoff state
 
+## Settled facts
+
+facts.md holds dated facts that stay true until replaced (where things run,
+who owns what). ` + "`love memory search`" + ` ranks it first, then core.md, now.md,
+other files, and archive/ last. ` + "`love memory doctor`" + ` warns about wording in
+facts.md that goes stale on its own ("currently", "for now", "現在", "暫定").
+Move replaced facts to archive/ instead of keeping them here.
+
 ## Topic map
 
 | File | Use |
 |---|---|
+| facts.md | Settled, dated facts (searched first) |
 | topics/decisions.md | Decisions and their rationale |
 | topics/preferences.md | User or team preferences |
 | topics/errors.md | Failures and prevention rules |
@@ -63,6 +72,12 @@ Append one fact as one line:
 ` + "`- YYYY-MM-DD: fact [source: where verified; confidence: high|medium|low]`" + `
 
 Use ` + "`love memory append`" + ` rather than editing by hand when possible. Never write secrets or private personal data.
+`,
+	"facts.md": `# Facts
+
+Settled facts, one per line, each with its date and source. Searched first.
+
+## Records
 `,
 	"topics/decisions.md": `# Decisions
 

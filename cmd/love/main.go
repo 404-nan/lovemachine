@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -126,6 +127,7 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 	budget := fs.Int("budget", 2000, "recall: maximum characters of memory lines to return")
 	limit := fs.Int("limit", 10, "recall/search: maximum lines to return")
 	exact := fs.Bool("exact", false, "search: plain substring search in file order (pre-0.2 behavior)")
+	fuzzy := fs.Bool("fuzzy", false, "search: when no line holds every word, show close lines (marked ~)")
 	fix := fs.Bool("fix", false, "doctor: run compact when core.md+now.md is over the budget")
 	fileBytes := fs.Int("file-bytes", memory.DefaultDoctorFileBytes, "doctor: warn when a top-level markdown file is larger than this")
 	minCov := fs.Float64("min-coverage", 0, "recall: drop lines sharing less than this share of the query's words (0 = off)")
@@ -230,14 +232,17 @@ func runMemory(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "search":
 		if fs.NArg() == 0 {
-			fmt.Fprintln(stderr, "usage: love memory search <query> [--limit 10] [--exact] [--json]")
+			fmt.Fprintln(stderr, "usage: love memory search <query> [--limit 10] [--fuzzy | --exact] [--json]")
 			return 2
 		}
-		search := memory.Search
+		query := strings.Join(fs.Args(), " ")
+		var hits []memory.SearchHit
+		var err error
 		if *exact {
-			search = memory.SearchExact
+			hits, err = memory.SearchExact(context.Background(), *repo, query, *limit)
+		} else {
+			hits, err = memory.Search(context.Background(), *repo, query, memory.SearchOptions{Limit: *limit, Fuzzy: *fuzzy})
 		}
-		hits, err := search(*repo, strings.Join(fs.Args(), " "), *limit)
 		if err != nil {
 			fmt.Fprintf(stderr, "memory search: %v\n", err)
 			return 1
