@@ -20,6 +20,9 @@ type Config struct {
 		AdminListen string `json:"admin_listen"`
 		// PublicURL は外から見える https の起点（OAuth の issuer と resource に使う）。
 		PublicURL string `json:"public_url,omitempty"`
+		// AllowedHosts は /mcp に通す Host の追加分（"名前" か "名前:ポート"）。public_url の Host は自動で通る。
+		// 例: tailnet の socat 入口 "100.x.y.z:8421"。両方とも空なら localhost の Host だけ（DNS rebinding 対策）。
+		AllowedHosts []string `json:"allowed_hosts,omitempty"`
 		// MemoryRepo は gateway が読む共有記憶リポジトリ。上書きは不可。
 		MemoryRepo string `json:"memory_repo,omitempty"`
 		// Token は固定 bearer（env:NAME 参照のみ）。Kiro・Devin・Manus など header を送れる所向け。
