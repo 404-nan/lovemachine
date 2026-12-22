@@ -170,7 +170,8 @@ Use `love sync-mcp --dry-run` first. Safety rules:
 - An entry that is already right is not rewritten (`unchanged ...`). The first write of an existing file leaves `<file>.bak-lovemachine`.
 - Each file is read, changed and written under a per-file lock in the state directory, and re-read just before it is replaced: if anything else changed it meanwhile, it is left alone and the command exits 1 (run it again).
 - Large numbers and `<>&` in your files are written back exactly.
-- A file that is not valid JSON, a commented `opencode.jsonc`, a file with text (such as a comment) after its JSON object, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported. Invalid JSON makes the command exit 1; the other clients are still synced either way.
+- A file that is not valid JSON, a commented `opencode.jsonc`, a file with text (such as a comment) after its JSON object, or a Codex `[mcp_servers.lovemachine]` table written by hand is left alone and reported (`error ...` or `skip ...`); the other clients are still synced.
+- Exit status: 1 when any config could not be read or written (invalid JSON, a changed file, a lock timeout), or when no requested config ended up synced, for example `--only opencode` with a commented `opencode.jsonc`. A run that synced at least one client and only skipped others exits 0 and prints the `skip` lines.
 - Codex updates only the managed LoveMachine block. A server name with a dot is written quoted (`[mcp_servers."my.server"]`).
 
 ## Memory search (`memory_search`)
@@ -179,7 +180,7 @@ Use `love sync-mcp --dry-run` first. Safety rules:
 
 - By default only lines that contain every query word (after folding) come back, as `exact` hits. Every line the pre-0.2 substring search returned is still returned, now best first.
 - With `fuzzy: true` (`--fuzzy`), and only when no line is exact, lines sharing enough of the query (at least 40% of its terms; particle edges such as `の取` count 0.3) come back as `fuzzy`, e.g. `バックアップの取り方` finds `バックアップは毎晩取る`. Treat them as leads to read, not as evidence.
-- Queries are limited to 1,000 characters; a cancelled MCP call stops the search.
+- Queries are limited to 1,000 characters (with `exact: true` too). All query words are looked for in one pass over each line, and a cancelled MCP call stops the search within about 64 KiB of text, even inside one very long line.
 - File weight: `facts.md` 2.0 > `core.md` 1.7 > `now.md` 1.4 > other files 1.0; anything under `archive/` is halved. `love init` creates an empty `facts.md` for settled, dated facts, and `love memory doctor` checks it for wording that goes stale. Heading lines and lines under a matching heading get a small bonus; words inside the `[source: ...]` tag count a quarter.
 - Hits keep `file`, `line`, `text` and add `score`, `match`, `heading`, and `snippet` (a window around the match, only for long lines).
 

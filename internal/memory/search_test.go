@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // All fixture text is invented for the test.
@@ -179,6 +180,37 @@ func TestSearchSpeed(t *testing.T) {
 	if per > limit {
 		t.Fatalf("search too slow: %v (limit %v)", per, limit)
 	}
+
+	// One 600 KB line and a 999-character query of 500 different one-rune
+	// words, all present only at the end of the line: every word must be
+	// found in one pass, not one pass per word.
+	var words []string
+	for i := 0; i < 500; i++ {
+		words = append(words, string(rune(0x4E00+i)))
+	}
+	query := strings.Join(words, " ")
+	if n := utf8.RuneCountInString(query); n != 999 {
+		t.Fatalf("query is %d runes", n)
+	}
+	long := t.TempDir()
+	writeMem(t, long, "topics/long.md", "# long\n"+strings.Repeat("あ", 200000)+strings.Join(words, "")+"\n")
+	for name, run := range map[string]func() ([]SearchHit, error){
+		"ranked": func() ([]SearchHit, error) {
+			return Search(context.Background(), long, query, SearchOptions{Limit: 5})
+		},
+		"exact": func() ([]SearchHit, error) { return SearchExact(context.Background(), long, query, 5) },
+	} {
+		start := time.Now()
+		hits, err := run()
+		took := time.Since(start)
+		t.Logf("%s, 600 KB line, 500-word query: %v", name, took)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("%s: hits=%d err=%v", name, len(hits), err)
+		}
+		if took > limit {
+			t.Fatalf("%s: many-word query on a long line took %v (limit %v)", name, took, limit)
+		}
+	}
 }
 
 func BenchmarkSearch(b *testing.B) {
@@ -237,5 +269,47 @@ func TestSearchStopsWhenCancelled(t *testing.T) {
 	}
 	if _, err := SearchExact(ctx, repo, "証明書", 10); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SearchExact err=%v", err)
+	}
+}
+
+// Cancelling while one very long line is being scanned must stop the scan
+// quickly, not after the line is done.
+func TestSearchCancelsInsideLongLine(t *testing.T) {
+	repo := t.TempDir()
+	// 16 M runes of mixed text: folding, bigrams and the substring check all
+	// have real work to do on this one line.
+	writeMem(t, repo, "topics/huge.md", "# huge\n"+strings.Repeat("サーバーの再起動abc ", 16<<20/12)+"\n")
+	var many []string
+	for i := 0; i < 150; i++ { // 7 + 150*5 - 1 = 756 runes, under the cap
+		many = append(many, fmt.Sprintf("w%03d", i))
+	}
+	big := t.TempDir()
+	writeMem(t, big, "topics/huge.md", "# huge\n"+strings.Repeat("AbCdEf ", 32<<20/7)+strings.Join(many, "")+"\n")
+	limit := 300 * time.Millisecond
+	if raceEnabled {
+		limit *= 10
+	}
+	for name, run := range map[string]func(context.Context) error{
+		"ranked": func(ctx context.Context) error {
+			_, err := Search(ctx, repo, "サーバ 再起動 xyz", SearchOptions{})
+			return err
+		},
+		"exact": func(ctx context.Context) error {
+			_, err := SearchExact(ctx, big, "abcdef "+strings.Join(many, " "), 5)
+			return err
+		},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(10*time.Millisecond, cancel)
+		start := time.Now()
+		err := run(ctx)
+		took := time.Since(start)
+		t.Logf("%s: returned %v after start (cancel at 10ms)", name, took)
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: err=%v, want context.Canceled", name, err)
+		}
+		if took > limit {
+			t.Errorf("%s: took %v to stop after cancel (limit %v)", name, took, limit)
+		}
 	}
 }

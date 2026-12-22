@@ -14,7 +14,7 @@
 - append-onlyでhash chain付きのworklog
 - MCPからの `memory_append` / `memory_context` / `memory_recall` / `git_claim` / `git_release`
 - `love memory recall`: 質問に関係する行だけを文字数の予算内で返す（日本語は kagome で語に区切って索引。ADR 0003）
-- `love memory search` / MCP `memory_search`: 索引も辞書も使わない順位付きの行検索。英数字の語と日本語の2文字組を BM25 で点を付ける。全角/半角（半角カタカナを含む）・ひらがな/カタカナ・「ー」の有無は同じ扱い。既定では全語を含む行（exact）だけを返す。`--fuzzy`（MCP は `fuzzy: true`）を付けると、exact が無いときだけ近い行（fuzzy）も返す。近い行は手がかりで、根拠ではない。`facts.md` > `core.md` > `now.md` > その他の順に重く、`archive/` は軽い。`love init` は空の `facts.md` を作る。問い合わせは 1,000 字まで。`--exact` で以前の単純な部分一致
+- `love memory search` / MCP `memory_search`: 索引も辞書も使わない順位付きの行検索。英数字の語と日本語の2文字組を BM25 で点を付ける。全角/半角（半角カタカナを含む）・ひらがな/カタカナ・「ー」の有無は同じ扱い。既定では全語を含む行（exact）だけを返す。`--fuzzy`（MCP は `fuzzy: true`）を付けると、exact が無いときだけ近い行（fuzzy）も返す。近い行は手がかりで、根拠ではない。`facts.md` > `core.md` > `now.md` > その他の順に重く、`archive/` は軽い。`love init` は空の `facts.md` を作る。問い合わせは 1,000 字まで（`--exact` も同じ）。問い合わせの語は1行につき1回の走査でまとめて探し、MCP の呼び出しが取り消されたら長い1行の途中でも止まる。`--exact` で以前の単純な部分一致
 - `love memory doctor`: 構成・秘密の走査・core.md+now.md の起動予算（14,000 バイト）・facts.md の古くなる言い方（「現在」「暫定」「予定」など）・ルート直下の大きすぎるファイルを1回で調べる。`--json` で機械向け、`--fix` で予算超えなら compact を走らせる
 - CLIのnamed lockとread/write path claim
 - SessionStart hook用JSON (`love memory hook`)
@@ -58,7 +58,7 @@ love sync-mcp --dry-run
 love sync-mcp
 ```
 
-`sync-mcp` は Claude Code、Codex、Gemini CLI、Devin CLI に `love serve` を stdio MCP server として登録します。Kiro CLI（`~/.kiro/settings/mcp.json`）、OpenCode（`~/.config/opencode/opencode.json`）、Qwen Code、Cursor、Windsurf、Amazon Q は設定ディレクトリがあるときだけ書きます。`--only kiro,opencode` で対象を絞れます。ほかのサーバや項目（`env`・`disabled`・`autoApprove` など）は残し、同じ内容なら書き直さず、既存ファイルの初回書き込みでは `.bak-lovemachine` を残します。前のエントリが remote だったときは `url`・`headers`・`oauth` などの remote 専用の項目を消します（OpenCode はスキーマが許す項目だけ残します）。ファイルごとにロックを取り、置き換える直前に読み直して、途中でほかから変わっていたら書きません。壊れた JSON、コメント付きの `opencode.jsonc`、JSON の後ろにコメントなどがあるファイルには触らずに知らせます。Codex でドットを含む名前は `[mcp_servers."my.server"]` と引用符で囲みます。stdioはローカル専用で、ネットワーク口は開きません。
+`sync-mcp` は Claude Code、Codex、Gemini CLI、Devin CLI に `love serve` を stdio MCP server として登録します。Kiro CLI（`~/.kiro/settings/mcp.json`）、OpenCode（`~/.config/opencode/opencode.json`）、Qwen Code、Cursor、Windsurf、Amazon Q は設定ディレクトリがあるときだけ書きます。`--only kiro,opencode` で対象を絞れます。ほかのサーバや項目（`env`・`disabled`・`autoApprove` など）は残し、同じ内容なら書き直さず、既存ファイルの初回書き込みでは `.bak-lovemachine` を残します。前のエントリが remote だったときは `url`・`headers`・`oauth` などの remote 専用の項目を消します（OpenCode はスキーマが許す項目だけ残します）。ファイルごとにロックを取り、置き換える直前に読み直して、途中でほかから変わっていたら書きません。壊れた JSON、コメント付きの `opencode.jsonc`、JSON の後ろにコメントなどがあるファイルには触らずに知らせます。読み書きに失敗したとき（壊れた JSON など）と、指定したクライアントを1つも同期できなかったとき（skip だけだったときを含む）は終了コード 1 です。1つでも同期でき、ほかが skip だっただけなら 0 で、skip の行を表示します。Codex でドットを含む名前は `[mcp_servers."my.server"]` と引用符で囲みます。stdioはローカル専用で、ネットワーク口は開きません。
 
 ## 安全の約束
 

@@ -133,8 +133,15 @@ func readJSONObject(path string) (data map[string]any, raw []byte, err error) {
 	return data, raw, nil
 }
 
-func skipTrailing(path string) string {
-	return "skip " + path + ": has text after the JSON object (a comment?), which a rewrite would drop; left unchanged"
+// skipped is returned by a writer that left a config alone on purpose
+// (writing would lose something the user wrote). Sync reports it as a
+// "skip" line, not as an error, but it does not count as synced.
+type skipped struct{ msg string }
+
+func (s skipped) Error() string { return s.msg }
+
+func skipTrailing(path string) error {
+	return skipped{"skip " + path + ": has text after the JSON object (a comment?), which a rewrite would drop; left unchanged"}
 }
 
 func encodeJSON(v any) ([]byte, error) {
@@ -209,7 +216,7 @@ var remoteKeys = map[string]bool{
 func mergeJSON(path string, spec ServerSpec, dry bool) (string, error) {
 	data, orig, err := readJSONObject(path)
 	if errors.Is(err, errTrailing) {
-		return skipTrailing(path), nil
+		return "", skipTrailing(path)
 	}
 	if err != nil {
 		return "", err
@@ -255,11 +262,11 @@ var openCodeLocalKeys = map[bool]map[string]bool{
 func writeOpenCode(path string, spec ServerSpec, dry bool) (string, error) {
 	data, orig, err := readJSONObject(path)
 	if errors.Is(err, errTrailing) {
-		return skipTrailing(path), nil
+		return "", skipTrailing(path)
 	}
 	if err != nil {
 		if strings.HasSuffix(path, ".jsonc") {
-			return fmt.Sprintf("skip %s: has comments or trailing commas, so it is not rewritten; add the server with: opencode mcp add %s --global -- %s", path, spec.Name, strings.Join(append([]string{spec.Command}, spec.Args...), " ")), nil
+			return "", skipped{fmt.Sprintf("skip %s: has comments or trailing commas, so it is not rewritten; add the server with: opencode mcp add %s --global -- %s", path, spec.Name, strings.Join(append([]string{spec.Command}, spec.Args...), " "))}
 		}
 		return "", err
 	}
@@ -368,7 +375,7 @@ func writeCodex(path string, spec ServerSpec, dry bool) (string, error) {
 	}
 	table := regexp.MustCompile(`(?m)^\s*\[\s*mcp_servers\s*\.\s*(` + names + `)\s*\]`)
 	if table.MatchString(outside) {
-		return fmt.Sprintf("skip %s: [mcp_servers.%s] is already defined outside the managed block; left unchanged", path, spec.Name), nil
+		return "", skipped{fmt.Sprintf("skip %s: [mcp_servers.%s] is already defined outside the managed block; left unchanged", path, spec.Name)}
 	}
 	if next == old {
 		return "unchanged " + path, nil
@@ -457,7 +464,9 @@ func lockTarget(stateDir, path string) (func(), error) {
 	return func() { _ = lock.Release() }, nil
 }
 
-// Sync writes the stdio server entry into every known client config. The
+// Sync writes the stdio server entry into every known client config. It
+// fails (ErrNothingSynced) when no requested config was written or already
+// up to date, for example when every one was skipped. The
 // original four (Claude Code, Codex, Gemini, Devin) are always written; the
 // others only when the client's config directory exists. Other servers and
 // other keys are kept, an entry that is already right is not rewritten, and
@@ -490,6 +499,7 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 	}
 	var actions []string
 	var errs []error
+	synced, skips := 0, 0
 	for _, t := range targets(home) {
 		if len(only) > 0 && !only[t.client] {
 			continue
@@ -512,12 +522,22 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 		}
 		action, err := t.write(t.path, spec, opt.DryRun)
 		release()
+		var skip skipped
+		if errors.As(err, &skip) {
+			actions = append(actions, skip.msg)
+			skips++
+			continue
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", t.client, err))
 			actions = append(actions, fmt.Sprintf("error %s: %v", t.path, err))
 			continue
 		}
 		actions = append(actions, action)
+		synced++
+	}
+	if synced == 0 {
+		errs = append(errs, fmt.Errorf("%w (%d skipped, %d failed)", ErrNothingSynced, skips, len(errs)))
 	}
 	return actions, errors.Join(errs...)
 }
@@ -525,3 +545,6 @@ func Sync(home string, spec ServerSpec, opt Options) ([]string, error) {
 // beforeWriteHook, when set (tests only), runs after a config is read and
 // before it is replaced.
 var beforeWriteHook func(path string)
+
+// ErrNothingSynced is returned when no requested client config was written.
+var ErrNothingSynced = errors.New("no client config was synced")

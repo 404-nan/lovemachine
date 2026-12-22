@@ -2,6 +2,7 @@ package mcpconfig
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -233,7 +234,7 @@ func TestSyncOpenCodeLayouts(t *testing.T) {
 	withComment := "{\n  // my settings\n  \"theme\": \"x\",\n}\n"
 	write(t, jsonc, withComment)
 	actions, err := Sync(home, testSpec(), Options{Only: []string{"opencode"}})
-	if err != nil || len(actions) != 1 || !strings.HasPrefix(actions[0], "skip ") || !strings.Contains(actions[0], "opencode mcp add lovemachine --global -- love serve") {
+	if !errors.Is(err, ErrNothingSynced) || len(actions) != 1 || !strings.HasPrefix(actions[0], "skip ") || !strings.Contains(actions[0], "opencode mcp add lovemachine --global -- love serve") {
 		t.Fatalf("jsonc actions=%v err=%v", actions, err)
 	}
 	if read(t, jsonc) != withComment {
@@ -400,8 +401,8 @@ func TestSyncSkipsTrailingContentAfterJSON(t *testing.T) {
 			client = "opencode"
 		}
 		actions, err := Sync(home, testSpec(), Options{Only: []string{client}})
-		if err != nil {
-			t.Fatalf("%s: %v", rel, err)
+		if !errors.Is(err, ErrNothingSynced) {
+			t.Fatalf("%s: err=%v, want ErrNothingSynced", rel, err)
 		}
 		if read(t, path) != body || len(actions) != 1 || !strings.HasPrefix(actions[0], "skip ") {
 			t.Fatalf("%s: trailing content rewritten or not reported: %v\n%s", rel, actions, read(t, path))
@@ -425,8 +426,8 @@ func TestSyncCodexQuotesDottedName(t *testing.T) {
 	path = filepath.Join(home, ".codex", "config.toml")
 	hand := "[mcp_servers.\"love.machine\"]\ncommand = \"mine\"\n"
 	write(t, path, hand)
-	if _, err := Sync(home, spec, Options{Only: []string{"codex"}}); err != nil {
-		t.Fatal(err)
+	if _, err := Sync(home, spec, Options{Only: []string{"codex"}}); !errors.Is(err, ErrNothingSynced) {
+		t.Fatalf("err=%v, want ErrNothingSynced", err)
 	}
 	if read(t, path) != hand {
 		t.Fatal("hand-written quoted table was touched")
@@ -480,5 +481,38 @@ func TestSyncSerializesConcurrentRuns(t *testing.T) {
 		if !strings.Contains(text, fmt.Sprintf(`"srv%d"`, i)) {
 			t.Fatalf("lost srv%d in concurrent sync:\n%s", i, text)
 		}
+	}
+}
+
+// A run that could not write any requested client config must fail, so a
+// script does not take "skip" for success.
+func TestSyncFailsWhenNothingWasSynced(t *testing.T) {
+	cases := map[string]struct {
+		client, rel, body string
+	}{
+		"trailing comment": {"kiro", ".kiro/settings/mcp.json", "{\"mcpServers\":{}}\n// note\n"},
+		"commented jsonc":  {"opencode", ".config/opencode/opencode.jsonc", "{\n  // note\n  \"theme\": \"x\",\n}\n"},
+		"hand codex table": {"codex", ".codex/config.toml", "[mcp_servers.lovemachine]\ncommand = \"mine\"\n"},
+	}
+	for name, c := range cases {
+		home := t.TempDir()
+		path := filepath.Join(home, filepath.FromSlash(c.rel))
+		write(t, path, c.body)
+		actions, err := Sync(home, testSpec(), Options{Only: []string{c.client}})
+		if err == nil || !errors.Is(err, ErrNothingSynced) {
+			t.Errorf("%s: err=%v actions=%v, want ErrNothingSynced", name, err, actions)
+		}
+		if countPrefix(actions, "skip ") != 1 || read(t, path) != c.body {
+			t.Errorf("%s: actions=%v or file changed", name, actions)
+		}
+	}
+
+	// Something written and something skipped: success, with the skip shown.
+	home := t.TempDir()
+	path := filepath.Join(home, ".kiro", "settings", "mcp.json")
+	write(t, path, "{\"mcpServers\":{}}\n// note\n")
+	actions, err := Sync(home, testSpec(), Options{Only: []string{"kiro", "claude"}})
+	if err != nil || countPrefix(actions, "skip ") != 1 || countPrefix(actions, "wrote ") != 1 {
+		t.Fatalf("partial: err=%v actions=%v", err, actions)
 	}
 }

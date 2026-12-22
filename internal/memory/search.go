@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -114,13 +113,17 @@ func voiced(r rune, semi bool) (rune, bool) {
 }
 
 // fold returns the folded runes of s and, for each, its rune index in s.
-func fold(s string) ([]rune, []int) { return foldInto(nil, nil, s) }
+func fold(s string) ([]rune, []int) { return foldInto(nil, nil, s, nil) }
 
-// foldInto is fold writing into the given buffers (reset first).
-func foldInto(out []rune, pos []int, s string) ([]rune, []int) {
+// foldInto is fold writing into the given buffers (reset first). It returns
+// early (with a partial result) when st says to stop.
+func foldInto(out []rune, pos []int, s string, st *stopper) ([]rune, []int) {
 	out, pos = out[:0], pos[:0]
 	i := 0
 	for _, r := range s {
+		if i&0xFFF == 0xFFF && st.step(0x1000) {
+			return out, pos
+		}
 		if mark := r == 0xFF9E || r == 0x3099 || r == 0x309B; mark || r == 0xFF9F || r == 0x309A || r == 0x309C {
 			if n := len(out); n > 0 {
 				if v, ok := voiced(out[n-1], !mark); ok {
@@ -164,15 +167,6 @@ func sourceStart(line string) int {
 	return i
 }
 
-// runeBytes encodes runes as UTF-8 into buf (reset first).
-func runeBytes(buf []byte, r []rune) []byte {
-	buf = buf[:0]
-	for _, c := range r {
-		buf = utf8.AppendRune(buf, c)
-	}
-	return buf
-}
-
 func stemASCII(w string) string {
 	switch {
 	case len(w) > 5 && strings.HasSuffix(w, "ing"):
@@ -199,13 +193,26 @@ type term struct {
 //
 // When words is false, ASCII words are counted (emitted with an empty term)
 // but not built, which saves an allocation per word when the query has none.
-func tokenize(r []rune, uni, words bool, emit func(t term, at int, regular bool)) {
+//
+// It returns early when st says to stop.
+func tokenize(r []rune, uni, words bool, st *stopper, emit func(t term, at int, regular bool)) {
+	done := 0 // runes passed since the last stop check
+	tick := func(n int) bool {
+		if done += n; done < 0x1000 {
+			return false
+		}
+		done = 0
+		return st.step(0x1000)
+	}
 	for i := 0; i < len(r); {
 		switch {
 		case isASCIIWord(r[i]):
 			j := i
 			for j < len(r) && isASCIIWord(r[j]) {
 				j++
+			}
+			if tick(j - i) {
+				return
 			}
 			t := term{w: "\x00"}
 			if words {
@@ -222,16 +229,25 @@ func tokenize(r []rune, uni, words bool, emit func(t term, at int, regular bool)
 				emit(term{k: [2]rune{r[i], 0}}, i, true)
 			} else {
 				for p := i; p+1 < j; p++ {
+					if tick(1) {
+						return
+					}
 					emit(term{k: [2]rune{r[p], r[p+1]}}, p, true)
 				}
 				if uni {
 					for p := i; p < j; p++ {
+						if tick(1) {
+							return
+						}
 						emit(term{k: [2]rune{r[p], 0}}, p, false)
 					}
 				}
 			}
 			i = j
 		default:
+			if tick(1) {
+				return
+			}
 			i++
 		}
 	}
@@ -247,7 +263,7 @@ type searchLine struct {
 	dl      int
 	exact   bool
 	first   int // folded index of the earliest query-term hit, -1 if none
-	pos     []int
+	at      int // rune index of that hit in text (for the snippet)
 }
 
 // MaxSearchQueryRunes bounds a ranked search query. Longer queries are
@@ -281,12 +297,14 @@ func Search(ctx context.Context, repo, query string, opt SearchOptions) ([]Searc
 		limit = 30
 	}
 	var foldedFields [][]byte
-	var rawFields []string // words that fold to nothing (e.g. "ー"): plain substring
+	// Words that fold to nothing (only ー, 〜 and sound marks, which have no
+	// case) are matched as plain substrings of the original line.
+	var rawFields [][]byte
 	for _, f := range fields {
 		if r, _ := fold(f); len(r) > 0 {
 			foldedFields = append(foldedFields, []byte(string(r)))
 		} else {
-			rawFields = append(rawFields, strings.ToLower(f))
+			rawFields = append(rawFields, []byte(f))
 		}
 	}
 	qset := map[term]bool{}
@@ -298,7 +316,7 @@ func Search(ctx context.Context, repo, query string, opt SearchOptions) ([]Searc
 	qr, qpos := fold(query)
 	orig := []rune(query)
 	isHira := func(at int) bool { r := orig[qpos[at]]; return r >= 0x3041 && r <= 0x309F }
-	tokenize(qr, false, true, func(t term, at int, _ bool) {
+	tokenize(qr, false, true, nil, func(t term, at int, _ bool) {
 		qset[t] = true
 		w := 1.0
 		if t.w == "" && t.k[1] != 0 && isHira(at) != isHira(at+1) {
@@ -316,7 +334,7 @@ func Search(ctx context.Context, repo, query string, opt SearchOptions) ([]Searc
 	if err != nil {
 		return nil, err
 	}
-	q := &searchQuery{fields: foldedFields, raw: rawFields, terms: qset, uni: uni, words: words}
+	q := &searchQuery{fields: newMatcher(dedupe(foldedFields)), raw: newMatcher(dedupe(rawFields)), terms: qset, uni: uni, words: words}
 	scans := make([]fileScan, len(files))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
@@ -436,19 +454,15 @@ func Search(ctx context.Context, repo, query string, opt SearchOptions) ([]Searc
 			Match:   kind,
 			Heading: s.sl.heading,
 		}
-		start := 0
-		if s.sl.first >= 0 && s.sl.first < len(s.sl.pos) {
-			start = s.sl.pos[s.sl.first]
-		}
-		h.Snippet = snippet(s.sl.text, start)
+		h.Snippet = snippet(s.sl.text, s.sl.at)
 		hits = append(hits, h)
 	}
 	return hits, nil
 }
 
 type searchQuery struct {
-	fields     [][]byte
-	raw        []string
+	fields     *matcher // every folded query word, matched against the folded line
+	raw        *matcher // query words that fold to nothing, against the line itself
 	terms      map[term]bool
 	uni, words bool
 }
@@ -463,14 +477,16 @@ type fileScan struct {
 
 func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 	fs := fileScan{df: map[term]int{}}
-	foldedFields, qset, uni, words := q.fields, q.terms, q.uni, q.words
+	qset, uni, words := q.terms, q.uni, q.words
 	heading := ""
 	var htf map[term]bool
 	var r []rune
 	var pos []int
-	var buf []byte
+	var fsc, rsc scratch
+	// st checks ctx every 64 KiB of work, inside long lines too.
+	st := newStopper(ctx)
 	for i, line := range strings.Split(text, "\n") {
-		if i%512 == 511 && ctx.Err() != nil {
+		if st.step(len(line) + 1) {
 			return fileScan{}
 		}
 		line = strings.TrimRight(line, "\r")
@@ -478,7 +494,7 @@ func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 			continue
 		}
 		isHeading := strings.HasPrefix(line, "#")
-		r, pos = foldInto(r, pos, line)
+		r, pos = foldInto(r, pos, line, st)
 		sl := &searchLine{file: rel, line: i + 1, text: line, first: -1}
 		// A term in the "[source: ...; confidence: ...]" tail counts a
 		// quarter and the tail does not lengthen the line.
@@ -487,7 +503,7 @@ func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 			orig := utf8.RuneCountInString(line[:m])
 			meta = sort.Search(len(pos), func(i int) bool { return pos[i] >= orig })
 		}
-		tokenize(r, uni, words, func(t term, at int, regular bool) {
+		tokenize(r, uni, words, st, func(t term, at int, regular bool) {
 			w := 1.0
 			if at >= meta {
 				w = 0.25
@@ -517,29 +533,21 @@ func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 				htf[t] = true
 			}
 		}
-		if len(foldedFields)+len(q.raw) > 0 {
+		if q.fields != nil || q.raw != nil {
 			sl.exact = true
-			for _, f := range q.raw {
-				if !strings.Contains(strings.ToLower(line), f) {
-					sl.exact = false
-				}
+			if q.raw != nil {
+				sl.exact = feedChunks(q.raw.start(&rsc), line, st, nil)
 			}
-			if sl.exact && len(foldedFields) > 0 {
-				buf = runeBytes(buf, r)
-			}
-			for _, f := range foldedFields {
-				if !sl.exact {
-					break
-				}
-				idx := bytes.Index(buf, f) // linear in the line length
-				if idx < 0 {
-					sl.exact = false
-					break
-				}
-				if at := utf8.RuneCount(buf[:idx]); sl.first < 0 || at < sl.first {
+			if sl.exact && q.fields != nil {
+				at, all := q.fields.allRunes(r, &fsc, st)
+				sl.exact = all
+				if all && (sl.first < 0 || at < sl.first) {
 					sl.first = at
 				}
 			}
+		}
+		if st.stopped {
+			return fileScan{}
 		}
 		if sl.tf == nil && !sl.exact {
 			continue
@@ -551,10 +559,37 @@ func scanFile(ctx context.Context, rel, text string, q *searchQuery) fileScan {
 			sl.heading = heading
 			sl.htf = htf
 		}
-		sl.pos = append([]int(nil), pos...)
+		if sl.first >= 0 && sl.first < len(pos) {
+			sl.at = pos[sl.first]
+		}
 		fs.matched = append(fs.matched, sl)
 	}
 	return fs
+}
+
+// feedChunks feeds line to b in rune-aligned pieces of about 64 KiB, each
+// passed through conv when it is set, checking st between pieces. It reports
+// whether b saw every pattern.
+func feedChunks(b *byteScan, line string, st *stopper, conv func(string) string) bool {
+	for len(line) > 0 {
+		n := min(len(line), stopEvery)
+		// Back up to the start of a rune (at most UTFMax-1 bytes).
+		for k := 0; k < utf8.UTFMax-1 && n < len(line) && n > 1 && !utf8.RuneStart(line[n]); k++ {
+			n--
+		}
+		chunk := line[:n]
+		line = line[n:]
+		if conv != nil {
+			chunk = conv(chunk)
+		}
+		if b.feed(chunk) {
+			return true
+		}
+		if st.step(n) {
+			return false
+		}
+	}
+	return b.m == nil
 }
 
 // snippet cuts a window of the line around rune index at, or returns "" when
@@ -590,6 +625,16 @@ func SearchExact(ctx context.Context, repo, query string, limit int) ([]SearchHi
 	if len(terms) == 0 {
 		return nil, errors.New("search query is empty")
 	}
+	if utf8.RuneCountInString(query) > MaxSearchQueryRunes {
+		return nil, ErrQueryTooLong
+	}
+	pats := make([][]byte, len(terms))
+	for i, t := range terms {
+		pats[i] = []byte(t)
+	}
+	m := newMatcher(dedupe(pats))
+	var sc scratch
+	st := newStopper(ctx)
 	if limit <= 0 {
 		limit = 30
 	}
@@ -607,13 +652,14 @@ func SearchExact(ctx context.Context, repo, query string, limit int) ([]SearchHi
 			continue
 		}
 		for i, line := range strings.Split(string(raw), "\n") {
-			lower := strings.ToLower(line)
-			ok := true
-			for _, t := range terms {
-				if !strings.Contains(lower, t) {
-					ok = false
-					break
-				}
+			if st.step(len(line) + 1) {
+				return nil, ctx.Err()
+			}
+			// Lower-casing maps each rune on its own, so lowering the line
+			// in rune-aligned chunks gives the same text as lowering it whole.
+			ok := feedChunks(m.start(&sc), line, st, strings.ToLower)
+			if st.stopped {
+				return nil, ctx.Err()
 			}
 			if ok {
 				hits = append(hits, SearchHit{File: rel, Line: i + 1, Text: truncateUTF8(line, 600)})
