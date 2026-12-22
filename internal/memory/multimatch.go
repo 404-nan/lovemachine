@@ -114,6 +114,14 @@ func (m *matcher) allRunes(r []rune, sc *scratch, st *stopper) (first int, all b
 	}
 	sc.reset(len(m.plen))
 	left, first := len(m.plen), -1
+	// Empty patterns end at the root and match at 0, like strings.Index.
+	for _, id := range m.out[0] {
+		sc.seen[id] = sc.stamp
+		first = 0
+		if left--; left == 0 {
+			return 0, true
+		}
+	}
 	var buf [utf8.UTFMax]byte
 	s := int32(0)
 	for i, c := range r {
@@ -156,7 +164,12 @@ func (m *matcher) start(sc *scratch) *byteScan {
 		return &byteScan{}
 	}
 	sc.reset(len(m.plen))
-	return &byteScan{m: m, sc: sc, left: len(m.plen)}
+	b := &byteScan{m: m, sc: sc, left: len(m.plen)}
+	for _, id := range m.out[0] { // empty patterns always match
+		sc.seen[id] = sc.stamp
+		b.left--
+	}
+	return b
 }
 
 // feed scans p and reports whether every pattern has now been seen.

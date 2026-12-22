@@ -589,7 +589,7 @@ func feedChunks(b *byteScan, line string, st *stopper, conv func(string) string)
 			return false
 		}
 	}
-	return b.m == nil
+	return b.left == 0 // nil matcher or only empty patterns
 }
 
 // snippet cuts a window of the line around rune index at, or returns "" when

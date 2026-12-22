@@ -23,7 +23,7 @@ func TestMatcherAgreesWithNaive(t *testing.T) {
 		text := word(rng.Intn(40))
 		var pats [][]byte
 		for i := rng.Intn(6) + 1; i > 0; i-- {
-			pats = append(pats, []byte(word(rng.Intn(4)+1)))
+			pats = append(pats, []byte(word(rng.Intn(4)))) // 0 = empty word, matches at 0 like strings.Index
 		}
 		pats = dedupe(pats)
 		m := newMatcher(pats)
