@@ -425,13 +425,12 @@ func checkFindings(repo string) []DoctorFinding {
 			add("layout", rel, "read "+path+": "+err.Error())
 			return nil
 		}
-		result := scan.Scan(string(raw))
 		seen := map[string]bool{}
-		for _, finding := range result.Findings {
-			// Stored notes are full of commit hashes and paths, so only definite
-			// credential patterns fail the check; entropy guesses and example
-			// emails are still refused at append time.
-			if finding.Type == "secret" && finding.Severity == scan.SeverityHigh && !seen[finding.Name] && !slugOnly(string(raw), finding) {
+		// Stored notes are full of commit hashes and paths, so only definite
+		// credential patterns fail the check; entropy guesses and example
+		// emails are still refused at append time.
+		for _, finding := range scan.HighSecrets(string(raw)) {
+			if !seen[finding.Name] && !slugOnly(string(raw), finding) {
 				seen[finding.Name] = true
 				add("secret", rel, fmt.Sprintf("%s contains %s/%s", rel, finding.Type, finding.Name))
 			}

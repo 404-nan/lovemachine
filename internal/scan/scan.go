@@ -1118,7 +1118,20 @@ func (o whitespaceSplitOccurrence) coveredByFindings(findings []Finding) bool {
 	return true
 }
 
-func detectSecrets(body string) []Finding {
+// HighSecrets は、決まった形の鍵（SeverityHigh の secret）だけを探す。
+// Scan の Findings から high の secret を抜いた物と同じ結果になる。entropy などの推測を
+// 計算しないので、保存済みのノートをまとめて調べる時に使う。
+func HighSecrets(body string) []Finding {
+	out := detectHighSecrets(body)
+	for _, variant := range scanVariants(body) {
+		out = append(out, detectHighSecrets(variant)...)
+	}
+	out = append(out, detectHighSecrets(compactKnownSecretSurface(normalizedScanFlat(body)))...)
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Start < out[j].Start })
+	return out
+}
+
+func detectHighSecrets(body string) []Finding {
 	var out []Finding
 
 	// private key block は最優先（block全体をspanにする）
@@ -1139,6 +1152,11 @@ func detectSecrets(body string) []Finding {
 			out = append(out, Finding{"secret", d.name, SeverityHigh, loc[0], loc[1]})
 		}
 	}
+	return out
+}
+
+func detectSecrets(body string) []Finding {
+	out := detectHighSecrets(body)
 
 	// .env 形式: KEY文脈があるので閾値を下げる。数字のみ・低エントロピーは除外。
 	for _, m := range reEnvAssign.FindAllStringSubmatchIndex(body, -1) {
